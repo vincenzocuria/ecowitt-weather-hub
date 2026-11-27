@@ -118,7 +118,10 @@ class HomeAssistantClient:
         try:
             session = await self.get_session()
             url = f"{settings.HASS_URL}/api/services/{domain}/{service}"
-            async with session.post(url, headers=self._headers(), json=payload) as resp:
+            # I dispositivi cloud (es. VMC Helty Flow Cloud) rispondono solo dopo che il pannello
+            # ha confermato il comando: anche 10-15 s, oltre il timeout standard di 8 s.
+            extra = {"timeout": aiohttp.ClientTimeout(total=30.0)} if domain == "fan" else {}
+            async with session.post(url, headers=self._headers(), json=payload, **extra) as resp:
                 if resp.status in (200, 201):
                     res_json = await resp.json()
                     target_desc = f" su {entity_id}" if entity_id else ""
@@ -130,9 +133,12 @@ class HomeAssistantClient:
                     err_txt = await resp.text()
                     logger.error("❌ [HASS] Errore chiamata servizio %s.%s (HTTP %s): %s", domain, service, resp.status, err_txt)
                     return {"success": False, "error": f"HTTP {resp.status}: {err_txt}"}
+        except asyncio.TimeoutError:
+            logger.error("❌ [HASS] Timeout servizio %s.%s su %s", domain, service, entity_id)
+            return {"success": False, "error": "Home Assistant non ha risposto in tempo: il comando potrebbe essere comunque arrivato"}
         except Exception as e:
             logger.error("❌ [HASS] Errore connessione servizio %s: %s", entity_id, e)
-            return {"success": False, "error": str(e)}
+            return {"success": False, "error": str(e) or type(e).__name__}
 
     async def close(self):
         """Chiude la sessione HTTP."""
