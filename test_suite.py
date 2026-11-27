@@ -2825,7 +2825,17 @@ def test_vmc_automation_modes_and_manual_pause():
     # umidità: sopra 65% velocità alta (più bassa di notte), resta finché non scende sotto 58%
     humid = dict(base, humidity=67.0)
     assert V.desired_mode(humid, cfg, day, False)[:1] == ("speed:4",)
-    assert V.desired_mode(humid, cfg, night, False)[0] == "speed:3"
+    assert V.desired_mode(humid, cfg, night, False)[0] == "speed:2"
+    # spinta prima (21:30-22:30) e dopo (07:00-08:00) la notte
+    at = lambda h, m: datetime(2026, 11, 27, h, m, tzinfo=tz)
+    assert V.desired_mode(base, cfg, at(21, 29), False)[0] == "speed:2"
+    assert V.desired_mode(base, cfg, at(21, 30), False)[0] == "speed:3"
+    assert V.desired_mode(base, cfg, at(22, 29), False)[0] == "speed:3"
+    assert V.desired_mode(base, cfg, at(22, 30), False)[0] == "preset:night"
+    assert V.desired_mode(base, cfg, at(7, 0), False)[1].endswith("08:00")
+    assert V.desired_mode(base, cfg, at(8, 0), False)[0] == "speed:2"
+    assert V.desired_mode(base, dict(cfg, night_start="00:30"), at(23, 45), False)[0] == "speed:3"
+    assert V.desired_mode(base, dict(cfg, pre_night_min=0), at(22, 0), False)[0] == "speed:2"
     assert V.desired_mode(dict(base, humidity=61.0), cfg, day, True)[0] == "speed:4"
     assert V.desired_mode(dict(base, humidity=57.0), cfg, day, True)[0] == "speed:2"
     # free cooling: dentro caldo e fuori più fresco, ma non se l'umidità è alta

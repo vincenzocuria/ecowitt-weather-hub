@@ -5,7 +5,9 @@ di priorità:
 1. umidità alta (sopra la soglia, con isteresi) -> velocità alta (più bassa di notte, per il rumore)
 2. free cooling: dentro caldo e fuori più fresco -> aria fresca senza recupero di calore
 3. fascia notte -> modalità Notte (silenziosa)
-4. giorno -> velocità scelta (di solito 2)
+4. spinta prima e dopo la notte -> velocità più alta: si cambia l'aria della camera prima di
+   dormire e si smaltisce l'umidità/CO2 accumulata nella notte, così la notte resta silenziosa
+5. giorno -> velocità scelta (di solito 2)
 
 Un comando parte solo quando la modalità giusta cambia, per non tempestare il cloud Helty.
 Se qualcuno cambia la ventola a mano (app, pannello, app Helty), l'automazione se ne accorge e
@@ -32,7 +34,10 @@ DEFAULTS: Dict[str, Any] = {
     "humidity_high": 65.0,
     "humidity_low": 58.0,     # sotto questa torna normale (isteresi)
     "humid_speed_day": 4,
-    "humid_speed_night": 3,
+    "humid_speed_night": 2,   # di notte niente rumore, anche con umidità alta
+    "boost_speed": 3,         # spinta prima e dopo la notte
+    "pre_night_min": 60,
+    "post_night_min": 60,
     "free_cooling": True,
     "fc_min_indoor": 24.0,    # free cooling solo se dentro fa caldo...
     "fc_delta": 2.0,          # ...e fuori ci sono almeno N gradi in meno
@@ -87,7 +92,10 @@ def save_config(entity_id: str, data: Dict[str, Any]) -> Dict[str, Any]:
     for key in ("night_start", "night_end"):
         if key in data:
             cfg[key] = _hhmm(data[key], cfg[key])
-    for key in ("day_speed", "humid_speed_day", "humid_speed_night"):
+    for key in ("pre_night_min", "post_night_min"):
+        if key in data:
+            cfg[key] = int(_num(data[key], 0, 180, cfg[key]))
+    for key in ("day_speed", "humid_speed_day", "humid_speed_night", "boost_speed"):
         if key in data:
             cfg[key] = int(_num(data[key], 1, 4, cfg[key]))
     if "humidity_high" in data:
@@ -110,6 +118,18 @@ def save_config(entity_id: str, data: Dict[str, Any]) -> Dict[str, Any]:
 def in_night(now: datetime, start: str, end: str) -> bool:
     t = now.strftime("%H:%M")
     return (start <= t < end) if start < end else (t >= start or t < end)
+
+
+def _min(hhmm: str) -> int:
+    h, m = hhmm.split(":")
+    return int(h) * 60 + int(m)
+
+
+def in_window(now: datetime, start_min: int, length: int) -> bool:
+    """True se `now` cade nei `length` minuti che partono da start_min (anche a cavallo della mezzanotte)."""
+    if length <= 0:
+        return False
+    return (now.hour * 60 + now.minute - start_min) % 1440 < length
 
 
 def current_mode(dev: Dict[str, Any]) -> Optional[str]:
@@ -146,6 +166,14 @@ def desired_mode(dev: Dict[str, Any], cfg: Dict[str, Any], now: datetime, humid_
         if "night" in presets:
             return "preset:night", f"Notte fino alle {cfg['night_end']}", False
         return "speed:1", f"Notte fino alle {cfg['night_end']}", False
+
+    boost = cfg["boost_speed"]
+    pre, post = cfg["pre_night_min"], cfg["post_night_min"]
+    if in_window(now, _min(cfg["night_start"]) - pre, pre) and boost > cfg["day_speed"]:
+        return f"speed:{boost}", f"Ricambio prima della notte: velocità {boost} fino alle {cfg['night_start']}", False
+    if in_window(now, _min(cfg["night_end"]), post) and boost > cfg["day_speed"]:
+        end = (_min(cfg["night_end"]) + post) % 1440
+        return f"speed:{boost}", f"Ricambio dopo la notte: velocità {boost} fino alle {end // 60:02d}:{end % 60:02d}", False
     return f"speed:{cfg['day_speed']}", f"Giorno: velocità {cfg['day_speed']} fino alle {cfg['night_start']}", False
 
 
