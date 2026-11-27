@@ -2834,6 +2834,7 @@ def test_vmc_automation_modes_and_manual_pause():
     assert V.desired_mode(base, cfg, at(22, 30), False)[0] == "preset:night"
     assert V.desired_mode(base, cfg, at(7, 0), False)[1].endswith("08:00")
     assert V.desired_mode(base, cfg, at(8, 0), False)[0] == "speed:2"
+    assert V.desired_mode(base, cfg, at(8, 0), False)[1].endswith("21:30")
     assert V.desired_mode(base, dict(cfg, night_start="00:30"), at(23, 45), False)[0] == "speed:3"
     assert V.desired_mode(base, dict(cfg, pre_night_min=0), at(22, 0), False)[0] == "speed:2"
     assert V.desired_mode(dict(base, humidity=61.0), cfg, day, True)[0] == "speed:4"

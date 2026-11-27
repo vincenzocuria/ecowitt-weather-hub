@@ -174,7 +174,11 @@ def desired_mode(dev: Dict[str, Any], cfg: Dict[str, Any], now: datetime, humid_
     if in_window(now, _min(cfg["night_end"]), post) and boost > cfg["day_speed"]:
         end = (_min(cfg["night_end"]) + post) % 1440
         return f"speed:{boost}", f"Ricambio dopo la notte: velocità {boost} fino alle {end // 60:02d}:{end % 60:02d}", False
-    return f"speed:{cfg['day_speed']}", f"Giorno: velocità {cfg['day_speed']} fino alle {cfg['night_start']}", False
+    until = cfg["night_start"]
+    if pre > 0 and boost > cfg["day_speed"]:
+        m = (_min(cfg["night_start"]) - pre) % 1440
+        until = f"{m // 60:02d}:{m % 60:02d}"
+    return f"speed:{cfg['day_speed']}", f"Giorno: velocità {cfg['day_speed']} fino alle {until}", False
 
 
 def mode_label(mode: Optional[str]) -> str:
