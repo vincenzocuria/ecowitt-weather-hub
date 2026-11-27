@@ -802,7 +802,7 @@ HASS_SERVICE_ALLOWLIST = {
     "climate": ("set_temperature", "set_hvac_mode", "set_fan_mode", "set_swing_mode", "turn_on", "turn_off"),
     "light": ("turn_on", "turn_off", "toggle"),
     "switch": ("turn_on", "turn_off", "toggle"),
-    "fan": ("turn_on", "turn_off", "set_percentage"),
+    "fan": ("turn_on", "turn_off", "set_percentage", "set_preset_mode"),
     "cover": ("open_cover", "close_cover", "stop_cover", "set_cover_position"),
     "valve": ("open_valve", "close_valve"),
     "media_player": ("turn_off", "turn_on", "volume_set", "volume_mute", "volume_up", "volume_down",
@@ -811,7 +811,7 @@ HASS_SERVICE_ALLOWLIST = {
 }
 HASS_SERVICE_DATA_KEYS = {
     "temperature", "hvac_mode", "fan_mode", "swing_mode",
-    "brightness", "brightness_pct", "position", "percentage",
+    "brightness", "brightness_pct", "position", "percentage", "preset_mode",
     "volume_level", "is_volume_muted", "source",
     "hs_color", "white", "color_temp_kelvin",
 }

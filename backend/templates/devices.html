@@ -1043,6 +1043,11 @@ function getDeviceType(dev) {
         return 'refrigerator';
     }
 
+    // 4b. VMC / Ventilazione meccanica (Helty Flow via Home Assistant)
+    if (dev.type === 'fan' || rawId.startsWith('fan.')) {
+        return 'fan';
+    }
+
     // 5. Climatizzatori, Pompe di Calore, Cronotermostati (Climate)
     if (cat === 'climate' || devType === 'thermostat' || devType === 'device_air_conditioner' || rawId.startsWith('climate.') || dev.ecosystem === 'thinq' || devType === 'wk' || name.includes('clima') || name.includes('termostat') || name.includes('condizionat')) {
         return 'climate';
@@ -1135,6 +1140,9 @@ function renderModalContent(deviceId) {
         case 'climate':
             html = renderClimateDetail(dev);
             break;
+        case 'fan':
+            html = renderFanDetail(dev);
+            break;
         case 'appliance':
             html = renderApplianceDetail(dev);
             break;
@@ -1168,7 +1176,7 @@ function renderModalContent(deviceId) {
     }
 
     // Aggiungi sezione Programmazione & Timer SOLO per dispositivi idonei
-    const schedulableTypes = ['plug', 'switch', 'light', 'climate', 'shutter', 'irrigation'];
+    const schedulableTypes = ['plug', 'switch', 'light', 'climate', 'fan', 'shutter', 'irrigation'];
     if (schedulableTypes.includes(dtype) || (dev.can_toggle && !['weather', 'scale', 'health', 'presence', 'energy', 'sensor'].includes(dtype))) {
         html += renderDeviceScheduleBox(dev);
     }
@@ -1639,6 +1647,116 @@ function renderClimateDetail(dev) {
             </div>
         </div>` : ''}
     `;
+}
+
+// 5b. VMC / Ventilazione meccanica (Helty Flow): velocità 1-4, boost, notte, free cooling
+const FAN_PRESET_UI = {
+    boost: { icon: '🚀', label: 'Boost' },
+    night: { icon: '🌙', label: 'Notte' },
+    sleep: { icon: '🌙', label: 'Notte' },
+    free_cooling: { icon: '🍃', label: 'Free cooling' },
+    'free cooling': { icon: '🍃', label: 'Free cooling' },
+    auto: { icon: '🔄', label: 'Auto' },
+};
+
+function renderFanDetail(dev) {
+    const isOn = dev.is_on === true;
+    const id = rtEsc(dev.raw_id);
+    const count = dev.fan_speed_count || 4;
+    const level = dev.preset_mode ? null : dev.fan_speed_level;
+    const presets = dev.preset_modes || [];
+    const fmt = (v, unit) => (v === null || v === undefined) ? '--' : `${v}${unit}`;
+
+    let speedBtns = '';
+    for (let i = 1; i <= count; i++) {
+        speedBtns += `<button class="pill-opt ${isOn && level === i ? 'active' : ''}" onclick="setFanSpeed('${id}', ${i}, ${count})">${'💨'.repeat(Math.min(i, 3))} ${i}</button>`;
+    }
+    const presetBtns = presets.map(p => {
+        const ui = FAN_PRESET_UI[String(p).toLowerCase()] || { icon: '✨', label: String(p).replace(/_/g, ' ') };
+        return `<button class="pill-opt ${isOn && dev.preset_mode === p ? 'active' : ''}" onclick="setFanPreset('${id}', '${rtEsc(p)}', '${rtEsc(ui.label)}')">${ui.icon} ${rtEsc(ui.label)}</button>`;
+    }).join('');
+
+    const stateText = !dev.is_online ? 'Non raggiungibile'
+        : !isOn ? 'VMC spenta'
+        : dev.preset_label ? `Modalità ${rtEsc(dev.preset_label)}`
+        : level ? `Velocità ${level} di ${count}` : 'VMC accesa';
+
+    return `
+        <div class="modal-quick-state-card ${isOn ? 'state-card-on' : 'state-card-off'}">
+            <div class="state-card-info">
+                <span class="state-indicator-dot ${isOn ? 'dot-on' : 'dot-off'}"></span>
+                <span class="state-text">${stateText}</span>
+            </div>
+            ${dev.can_toggle ? `
+                <button type="button" class="btn ${isOn ? 'btn-danger' : 'btn-success'}" onclick="modalToggleDevice(this, '${dev.ecosystem}', '${id}', ${isOn ? 'true' : 'false'})">
+                    ${isOn ? 'Spegni' : 'Accendi'}
+                </button>
+            ` : ''}
+        </div>
+
+        <div class="clima-options-section">
+            <span class="section-title">Velocità</span>
+            <div class="clima-pill-grid">${speedBtns}</div>
+            ${presetBtns ? `
+            <span class="section-title" style="margin-top: 1rem;">Modalità speciali</span>
+            <div class="clima-pill-grid">${presetBtns}</div>` : ''}
+        </div>
+
+        <div class="modal-telemetry-grid" style="margin-top: 1.25rem;">
+            <div class="telemetry-card">
+                <span class="tel-label">🏠 Temp. Interna</span>
+                <span class="tel-val">${fmt(dev.temp_indoor, '°C')}</span>
+            </div>
+            <div class="telemetry-card">
+                <span class="tel-label">🌳 Temp. Esterna</span>
+                <span class="tel-val">${fmt(dev.temp_outdoor, '°C')}</span>
+            </div>
+            <div class="telemetry-card">
+                <span class="tel-label">💧 Umidità Interna</span>
+                <span class="tel-val">${fmt(dev.humidity, '%')}</span>
+            </div>
+            <div class="telemetry-card">
+                <span class="tel-label">🧽 Filtro</span>
+                <span class="tel-val ${dev.filter_alarm ? 'text-danger' : (dev.filter_alarm === false ? 'text-success' : '')}">${dev.filter_alarm ? 'Da cambiare ⚠️' : (dev.filter_alarm === false ? 'OK' : '--')}</span>
+            </div>
+            ${dev.filter_air_m3 !== undefined && dev.filter_air_m3 !== null ? `
+            <div class="telemetry-card">
+                <span class="tel-label">🌬️ Aria filtrata</span>
+                <span class="tel-val">${Math.round(dev.filter_air_m3).toLocaleString('it-IT')} m³</span>
+            </div>` : ''}
+            <div class="telemetry-card">
+                <span class="tel-label">🟢 Stato Connessione</span>
+                <span class="tel-val ${dev.is_online ? 'text-success' : 'text-danger'}">${dev.is_online ? 'Online 🟢' : 'Offline 🔴'}</span>
+            </div>
+        </div>
+    `;
+}
+
+async function fanService(rawId, service, data, okMsg) {
+    try {
+        const resp = await fetch('/api/homeassistant/service', {
+            method: 'POST',
+            headers: {'Content-Type': 'application/json'},
+            body: JSON.stringify({ domain: 'fan', service, entity_id: rawId, data })
+        });
+        const res = await resp.json().catch(() => ({}));
+        if (!resp.ok || res.success === false) {
+            showToast(res.error || 'La VMC non ha risposto al comando', 'danger');
+            return;
+        }
+        if (navigator.vibrate) navigator.vibrate(10);
+        showToast(okMsg, 'success');
+        setTimeout(() => { if (typeof refreshCurrentDeviceDetail === 'function') refreshCurrentDeviceDetail(); else fetchDevicesData(); }, 1500);
+    } catch (e) {
+        showToast('Errore di comunicazione: ' + (e.message || e), 'danger');
+    }
+}
+
+function setFanSpeed(rawId, level, count) {
+    return fanService(rawId, 'set_percentage', { percentage: Math.round(level * 100 / (count || 4)) }, `VMC a velocità ${level}`);
+}
+function setFanPreset(rawId, preset, label) {
+    return fanService(rawId, 'set_preset_mode', { preset_mode: preset }, `VMC in modalità ${label}`);
 }
 
 // 6. Grandi Elettrodomestici (Lavatrice, Lavastoviglie, Asciugatrice)

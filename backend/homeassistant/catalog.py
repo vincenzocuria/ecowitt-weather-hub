@@ -22,6 +22,7 @@ def ha_state_label(state) -> str:
 
 
 from .media import is_cast_duplicate, is_full_tv, tv_fields, display_name as media_display_name, ON_STATES as MEDIA_ON_STATES
+from .ventilation import is_vmc, vmc_fields
 from .parsers.appliances import parse_washer_data, parse_dishwasher_data, parse_fridge_data
 from .parsers.presence import parse_presence_data
 from .parsers.health import parse_health_data
@@ -374,6 +375,16 @@ class CatalogHelper:
                     "energy_total_kwh": energy_kwh,
                     "energy_today_wh": energy_wh
                 }
+            elif domain == "fan":
+                cat = "climate"
+                is_on = state_str == "on" if is_online else None
+                vmc = is_vmc(entity_id, state_obj)
+                icon = "🌀"
+                cat_label = "VMC Ventilazione" if vmc else "Ventilatore"
+                extra_fields = vmc_fields(entity_id, state_obj, entities)
+                extra_fields["type"] = "fan"
+                extra_fields["is_vmc"] = vmc
+                status_text = extra_fields.pop("status_text")
             elif is_shutter:
                 cat = "shutters"
                 is_on = state_str in ("open", "on")
@@ -432,7 +443,7 @@ class CatalogHelper:
                 "category": cat,
                 "category_label": f"{cat_label} • HA",
                 "is_on": is_on,
-                "can_toggle": domain in ("switch", "light", "valve", "cover", "media_player", "climate"),
+                "can_toggle": domain in ("switch", "light", "valve", "cover", "media_player", "climate", "fan"),
                 "is_online": is_online,
                 "status_text": status_text,
                 "power_w": power_w,
