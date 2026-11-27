@@ -157,6 +157,11 @@
                         {% if dev.category == 'plugs' and dev.power_w is not none and dev.power_w > 0 %}
                             <span class="metric-tag tag-power">⚡ {{ dev.power_w }} W</span>
                             {% if dev.voltage_v %}<span class="metric-tag tag-volt">{{ dev.voltage_v }} V</span>{% endif %}
+                        {% elif dev.type == 'fan' %}
+                            {% if dev.auto %}<span class="metric-tag tag-info">🔄 Auto</span>{% endif %}
+                            {% if dev.temp_indoor is not none %}<span class="metric-tag tag-temp">🌡️ {{ dev.temp_indoor }}°C</span>{% endif %}
+                            {% if dev.humidity is not none %}<span class="metric-tag tag-info">💧 {{ dev.humidity|round|int }}%</span>{% endif %}
+                            {% if dev.filter_alarm %}<span class="metric-tag tag-target">⚠️ Filtro</span>{% endif %}
                         {% elif dev.category == 'climate' and dev.temp_current is not none %}
                             <span class="metric-tag tag-temp">🌡️ {{ dev.temp_current }}°C</span>
                             {% if dev.temp_set %}<span class="metric-tag tag-target">🎯 {{ dev.temp_set }}°C</span>{% endif %}
@@ -1669,15 +1674,17 @@ function renderFanDetail(dev) {
 
     let speedBtns = '';
     for (let i = 1; i <= count; i++) {
-        speedBtns += `<button class="pill-opt ${isOn && level === i ? 'active' : ''}" onclick="setFanSpeed('${id}', ${i}, ${count})">${'💨'.repeat(Math.min(i, 3))} ${i}</button>`;
+        speedBtns += `<button class="pill-opt ${isOn && !dev.auto && level === i ? 'active' : ''} ${isOn && dev.auto && level === i ? 'pill-auto-speed' : ''}" onclick="setFanSpeed('${id}', ${i}, ${count})">${i}</button>`;
     }
-    const presetBtns = presets.map(p => {
+    const autoBtn = dev.auto_entity_id ? `<button class="pill-opt ${isOn && dev.auto ? 'active' : ''}" onclick="setFanAuto('${id}', ${dev.auto ? 'false' : 'true'})">🔄 Auto</button>` : '';
+    const presetBtns = autoBtn + presets.map(p => {
         const ui = FAN_PRESET_UI[String(p).toLowerCase()] || { icon: '✨', label: String(p).replace(/_/g, ' ') };
         return `<button class="pill-opt ${isOn && dev.preset_mode === p ? 'active' : ''}" onclick="setFanPreset('${id}', '${rtEsc(p)}', '${rtEsc(ui.label)}')">${ui.icon} ${rtEsc(ui.label)}</button>`;
     }).join('');
 
     const stateText = !dev.is_online ? 'Non raggiungibile'
         : !isOn ? 'VMC spenta'
+        : dev.auto ? (level ? `Auto • velocità ${level}` : 'Modalità Auto')
         : dev.preset_label ? `Modalità ${rtEsc(dev.preset_label)}`
         : level ? `Velocità ${level} di ${count}` : 'VMC accesa';
 
@@ -1696,10 +1703,11 @@ function renderFanDetail(dev) {
 
         <div class="clima-options-section">
             <span class="section-title">Velocità</span>
-            <div class="clima-pill-grid">${speedBtns}</div>
+            <div class="clima-pill-grid vmc-grid" style="grid-template-columns: repeat(${count}, 1fr);">${speedBtns}</div>
             ${presetBtns ? `
             <span class="section-title" style="margin-top: 1rem;">Modalità speciali</span>
-            <div class="clima-pill-grid">${presetBtns}</div>` : ''}
+            <div class="clima-pill-grid vmc-grid" style="grid-template-columns: repeat(2, 1fr);">${presetBtns}</div>
+            ${dev.auto ? `<p class="text-dim" style="font-size: 0.78rem; margin: 0.6rem 0 0;">In Auto la velocità la sceglie la VMC dai suoi sensori; interviene solo con umidità interna sopra il 65% e aria esterna più fresca di almeno 5 °C.</p>` : ''}` : ''}
         </div>
 
         <div class="modal-telemetry-grid" style="margin-top: 1.25rem;">
@@ -1752,11 +1760,54 @@ async function fanService(rawId, service, data, okMsg) {
     }
 }
 
-function setFanSpeed(rawId, level, count) {
+// Una scelta manuale (velocità o modalità) toglie prima l'Auto, altrimenti la VMC la ignorerebbe
+async function fanLeaveAuto(rawId) {
+    const dev = devicesCatalog.find(d => d.raw_id === rawId);
+    if (!dev || !dev.auto || !dev.auto_entity_id) return true;
+    const resp = await fetch('/api/homeassistant/service', {
+        method: 'POST',
+        headers: {'Content-Type': 'application/json'},
+        body: JSON.stringify({ domain: 'switch', service: 'turn_off', entity_id: dev.auto_entity_id })
+    }).catch(() => null);
+    const ok = !!resp && resp.ok;
+    if (ok) dev.auto = false;
+    return ok;
+}
+
+async function setFanSpeed(rawId, level, count) {
+    if (!(await fanLeaveAuto(rawId))) return showToast('Non riesco a togliere la modalità Auto', 'danger');
     return fanService(rawId, 'set_percentage', { percentage: Math.round(level * 100 / (count || 4)) }, `VMC a velocità ${level}`);
 }
-function setFanPreset(rawId, preset, label) {
+async function setFanPreset(rawId, preset, label) {
+    if (!(await fanLeaveAuto(rawId))) return showToast('Non riesco a togliere la modalità Auto', 'danger');
     return fanService(rawId, 'set_preset_mode', { preset_mode: preset }, `VMC in modalità ${label}`);
+}
+async function setFanAuto(rawId, on) {
+    const dev = devicesCatalog.find(d => d.raw_id === rawId);
+    if (!dev || !dev.auto_entity_id) return;
+    try {
+        if (on && !dev.is_on) {
+            // L'Auto agisce solo con la VMC accesa: la accende a velocità 1
+            const r = await fetch('/api/homeassistant/service', {
+                method: 'POST', headers: {'Content-Type': 'application/json'},
+                body: JSON.stringify({ domain: 'fan', service: 'turn_on', entity_id: rawId })
+            });
+            if (!r.ok) return showToast('La VMC non si è accesa', 'danger');
+        }
+        const resp = await fetch('/api/homeassistant/service', {
+            method: 'POST', headers: {'Content-Type': 'application/json'},
+            body: JSON.stringify({ domain: 'switch', service: on ? 'turn_on' : 'turn_off', entity_id: dev.auto_entity_id })
+        });
+        const res = await resp.json().catch(() => ({}));
+        if (!resp.ok || res.success === false) return showToast(res.error || 'Comando Auto non riuscito', 'danger');
+        dev.auto = on;
+        if (navigator.vibrate) navigator.vibrate(10);
+        showToast(on ? 'VMC in modalità Auto' : 'Modalità Auto disattivata', 'success');
+        if (currentOpenDeviceId === dev.id) renderModalContent(dev.id);
+        setTimeout(() => { if (typeof refreshCurrentDeviceDetail === 'function') refreshCurrentDeviceDetail(); else fetchDevicesData(); }, 1500);
+    } catch (e) {
+        showToast('Errore di comunicazione: ' + (e.message || e), 'danger');
+    }
 }
 
 // 6. Grandi Elettrodomestici (Lavatrice, Lavastoviglie, Asciugatrice)

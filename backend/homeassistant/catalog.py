@@ -22,7 +22,7 @@ def ha_state_label(state) -> str:
 
 
 from .media import is_cast_duplicate, is_full_tv, tv_fields, display_name as media_display_name, ON_STATES as MEDIA_ON_STATES
-from .ventilation import is_vmc, vmc_fields
+from .ventilation import is_auto_switch, is_vmc, vmc_fields
 from .parsers.appliances import parse_washer_data, parse_dishwasher_data, parse_fridge_data
 from .parsers.presence import parse_presence_data
 from .parsers.health import parse_health_data
@@ -267,6 +267,9 @@ class CatalogHelper:
                 "_power", "_energy_saving", "frigorifero_express_mode", "_sleep_timer",
                 "_schedule_turn_on", "_schedule_turn_off", "aiuola_valve_2"
             )):
+                continue
+
+            if domain == "switch" and is_auto_switch(state_obj):
                 continue
 
             # TV LG già presente tramite "LG webOS TV": nasconde il doppione di Google Cast

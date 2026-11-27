@@ -1,0 +1,10 @@
+{
+  "domain": "helty_auto",
+  "name": "Helty Flow Cloud Auto",
+  "codeowners": [],
+  "dependencies": ["helty_cloud"],
+  "documentation": "https://www.home-assistant.io/integrations/helty_cloud",
+  "iot_class": "cloud_polling",
+  "requirements": [],
+  "version": "1.0.0"
+}

@@ -45,6 +45,11 @@ def preset_label(preset: Optional[str]) -> Optional[str]:
     return PRESET_LABELS.get(str(preset).lower(), str(preset).replace("_", " ").capitalize())
 
 
+def is_auto_switch(state_obj: Dict[str, Any]) -> bool:
+    """Switch Auto delle VMC: compare dentro la scheda della ventola, non come presa a sé."""
+    return bool(state_obj.get("attributes", {}).get("vmc_auto"))
+
+
 def is_vmc(entity_id: str, state_obj: Dict[str, Any]) -> bool:
     """Una fan con preset (boost/notte...) o col nome da VMC: la trattiamo come ventilazione meccanica."""
     attrs = state_obj.get("attributes", {})
@@ -108,11 +113,19 @@ def vmc_fields(entity_id: str, state_obj: Dict[str, Any], entities: Dict[str, Di
     }
     fields.update(related_sensors(entity_id, entities))
 
+    # Switch "Auto" creato dal componente helty_auto in Home Assistant (stato = ultimo comando inviato)
+    auto_id = f"switch.{entity_id.split('.', 1)[1]}_auto"
+    auto_state = entities.get(auto_id)
+    fields["auto_entity_id"] = auto_id if auto_state else None
+    fields["auto"] = bool(auto_state and str(auto_state.get("state")).lower() == "on")
+
     parts = []
     if state_str in ("unavailable", "unknown"):
         parts.append("Non disponibile")
     elif not is_on:
         parts.append("Spenta")
+    elif fields["auto"]:
+        parts.append(f"Auto • Velocità {speed}" if speed else "Auto")
     elif preset:
         parts.append(fields["preset_label"])
     elif speed:

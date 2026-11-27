@@ -5264,6 +5264,17 @@ body {
     color: #0b0f19;
     font-weight: 700;
 }
+/* VMC: griglie a colonne fisse, testo su una riga; la velocità scelta dall'Auto è tratteggiata */
+.vmc-grid .pill-opt {
+    min-width: 0;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+}
+.pill-opt.pill-auto-speed {
+    border: 2px dashed var(--accent);
+    color: var(--accent);
+}
 
 .section-title {
     font-size: 0.8rem;
