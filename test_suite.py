@@ -2802,3 +2802,66 @@ def test_routines_seed_run_and_schedule():
     assert asyncio.run(tvr.run({"id": "buongiorno", "name": "T", "actions": acts}))["ok"]
     assert th.calls == [("toggle", "media_player.soggiorno_tv", False)]
     assert [a["type"] for a in R.DEFAULT_ROUTINES[1]["actions"]] == ["lights", "tv", "cover"]
+
+
+def test_vmc_automation_modes_and_manual_pause():
+    import asyncio
+    from datetime import datetime, timedelta
+    from zoneinfo import ZoneInfo
+    from backend import vmc_automation as V
+
+    tz = ZoneInfo("Europe/Rome")
+    cfg = dict(V.DEFAULTS, enabled=True)
+    presets = ["boost", "night", "free_cooling"]
+    base = {"raw_id": "fan.test_vmc", "is_vmc": True, "is_online": True, "is_on": True,
+            "fan_speed_level": 2, "preset_mode": None, "preset_modes": presets,
+            "humidity": 55.0, "temp_indoor": 21.0, "temp_outdoor": 12.0}
+    day, night = datetime(2026, 11, 27, 15, 0, tzinfo=tz), datetime(2026, 11, 27, 23, 30, tzinfo=tz)
+
+    assert V.desired_mode(base, cfg, day, False)[0] == "speed:2"
+    assert V.desired_mode(base, cfg, night, False)[0] == "preset:night"
+    assert V.in_night(datetime(2026, 11, 27, 6, 59, tzinfo=tz), "22:30", "07:00")
+    assert not V.in_night(datetime(2026, 11, 27, 7, 0, tzinfo=tz), "22:30", "07:00")
+    # umidità: sopra 65% velocità alta (più bassa di notte), resta finché non scende sotto 58%
+    humid = dict(base, humidity=67.0)
+    assert V.desired_mode(humid, cfg, day, False)[:1] == ("speed:4",)
+    assert V.desired_mode(humid, cfg, night, False)[0] == "speed:3"
+    assert V.desired_mode(dict(base, humidity=61.0), cfg, day, True)[0] == "speed:4"
+    assert V.desired_mode(dict(base, humidity=57.0), cfg, day, True)[0] == "speed:2"
+    # free cooling: dentro caldo e fuori più fresco, ma non se l'umidità è alta
+    hot = dict(base, temp_indoor=26.0, temp_outdoor=22.0)
+    assert V.desired_mode(hot, cfg, night, False)[0] == "preset:free_cooling"
+    assert V.desired_mode(dict(hot, temp_outdoor=25.0), cfg, day, False)[0] == "speed:2"
+    assert V.desired_mode(dict(hot, humidity=70.0), cfg, day, False)[0] == "speed:4"
+
+    class FakeHass:
+        def __init__(self): self.dev, self.calls = dict(base, fan_speed_level=4), []
+        def get_catalog_devices(self): return [dict(self.dev)]
+        async def call_service(self, domain, service, eid=None, data=None, refresh=True):
+            self.calls.append((domain, service, data)); return {"success": True}
+
+    V.init_table()
+    conn = V.get_connection(); conn.execute("DELETE FROM vmc_automation"); conn.commit(); conn.close()
+    hass = FakeHass()
+    auto = V.VmcAutomation(hass=hass)
+    assert asyncio.run(auto.tick(day)) == []  # spenta di default: non tocca nulla
+    V.save_config("fan.test_vmc", {"enabled": True, "night_start": "21:00", "day_speed": 9})
+    assert V.get_config("fan.test_vmc")["day_speed"] == 4 and V.get_config("fan.test_vmc")["night_start"] == "21:00"
+    V.save_config("fan.test_vmc", {"day_speed": 2})
+
+    assert asyncio.run(auto.tick(day)) == ["fan.test_vmc"]
+    assert hass.calls == [("fan", "set_percentage", {"percentage": 50})]
+    hass.dev["fan_speed_level"] = 2
+    assert asyncio.run(auto.tick(day + timedelta(minutes=1))) == []  # già giusta: nessun comando
+    # qualcuno la mette a mano su Boost: pausa di 3 ore, poi torna da sola
+    hass.dev.update(preset_mode="boost")
+    assert asyncio.run(auto.tick(day + timedelta(minutes=20))) == []
+    assert auto.status("fan.test_vmc", day + timedelta(minutes=20))["paused_until"] == "18:20"
+    assert asyncio.run(auto.tick(day + timedelta(hours=2))) == []
+    assert asyncio.run(auto.tick(day + timedelta(hours=3, minutes=21))) == ["fan.test_vmc"]
+    # la sera passa da sola a Notte
+    hass.dev.update(preset_mode=None, fan_speed_level=2)
+    hass.calls.clear()
+    assert asyncio.run(auto.tick(datetime(2026, 11, 27, 21, 5, tzinfo=tz))) == ["fan.test_vmc"]
+    assert hass.calls == [("fan", "set_preset_mode", {"preset_mode": "night"})]
+    conn = V.get_connection(); conn.execute("DELETE FROM vmc_automation"); conn.commit(); conn.close()

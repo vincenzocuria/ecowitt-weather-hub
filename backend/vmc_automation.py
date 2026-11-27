@@ -1,0 +1,285 @@
+"""Automazione intelligente delle VMC (Helty Flow via Home Assistant).
+
+Le ventole restano accese H24; ogni minuto si decide la modalità giusta per ciascuna, in ordine
+di priorità:
+1. umidità alta (sopra la soglia, con isteresi) -> velocità alta (più bassa di notte, per il rumore)
+2. free cooling: dentro caldo e fuori più fresco -> aria fresca senza recupero di calore
+3. fascia notte -> modalità Notte (silenziosa)
+4. giorno -> velocità scelta (di solito 2)
+
+Un comando parte solo quando la modalità giusta cambia, per non tempestare il cloud Helty.
+Se qualcuno cambia la ventola a mano (app, pannello, app Helty), l'automazione se ne accorge e
+si mette in pausa per qualche ora su quella ventola, poi riprende da sola.
+"""
+from __future__ import annotations
+
+import asyncio
+import json
+import logging
+from datetime import datetime, timedelta
+from typing import Any, Dict, List, Optional, Tuple
+
+from backend.config import settings
+from backend.database import get_connection
+
+logger = logging.getLogger("weather_hub.vmc")
+
+DEFAULTS: Dict[str, Any] = {
+    "enabled": False,
+    "day_speed": 2,
+    "night_start": "22:30",
+    "night_end": "07:00",
+    "humidity_high": 65.0,
+    "humidity_low": 58.0,     # sotto questa torna normale (isteresi)
+    "humid_speed_day": 4,
+    "humid_speed_night": 3,
+    "free_cooling": True,
+    "fc_min_indoor": 24.0,    # free cooling solo se dentro fa caldo...
+    "fc_delta": 2.0,          # ...e fuori ci sono almeno N gradi in meno
+    "pause_hours": 3,
+}
+CONFIRM_GRACE_SEC = 600       # dopo un nostro comando, il cloud può metterci minuti a riportare lo stato
+TICK_SEC = 60
+
+
+# --------------------------------------------------------------------------- DB
+def init_table() -> None:
+    conn = get_connection()
+    conn.execute("CREATE TABLE IF NOT EXISTS vmc_automation (entity_id TEXT PRIMARY KEY, config_json TEXT NOT NULL)")
+    conn.commit()
+    conn.close()
+
+
+def get_config(entity_id: str) -> Dict[str, Any]:
+    init_table()
+    conn = get_connection()
+    row = conn.execute("SELECT config_json FROM vmc_automation WHERE entity_id = ?", (entity_id,)).fetchone()
+    conn.close()
+    cfg = dict(DEFAULTS)
+    if row:
+        try:
+            cfg.update(json.loads(row["config_json"]))
+        except (ValueError, TypeError):
+            pass
+    return cfg
+
+
+def _hhmm(value: Any, fallback: str) -> str:
+    try:
+        return datetime.strptime(str(value).strip()[:5], "%H:%M").strftime("%H:%M")
+    except ValueError:
+        return fallback
+
+
+def _num(value: Any, lo: float, hi: float, fallback: float) -> float:
+    try:
+        return max(lo, min(hi, float(value)))
+    except (TypeError, ValueError):
+        return fallback
+
+
+def save_config(entity_id: str, data: Dict[str, Any]) -> Dict[str, Any]:
+    cfg = get_config(entity_id)
+    if "enabled" in data:
+        cfg["enabled"] = bool(data["enabled"])
+    if "free_cooling" in data:
+        cfg["free_cooling"] = bool(data["free_cooling"])
+    for key in ("night_start", "night_end"):
+        if key in data:
+            cfg[key] = _hhmm(data[key], cfg[key])
+    for key in ("day_speed", "humid_speed_day", "humid_speed_night"):
+        if key in data:
+            cfg[key] = int(_num(data[key], 1, 4, cfg[key]))
+    if "humidity_high" in data:
+        cfg["humidity_high"] = _num(data["humidity_high"], 40, 90, cfg["humidity_high"])
+    cfg["humidity_low"] = min(cfg["humidity_high"] - 3, _num(data.get("humidity_low", cfg["humidity_low"]), 30, 90, cfg["humidity_low"]))
+    if "fc_min_indoor" in data:
+        cfg["fc_min_indoor"] = _num(data["fc_min_indoor"], 18, 32, cfg["fc_min_indoor"])
+    if "pause_hours" in data:
+        cfg["pause_hours"] = _num(data["pause_hours"], 0.5, 12, cfg["pause_hours"])
+    init_table()
+    conn = get_connection()
+    conn.execute("INSERT OR REPLACE INTO vmc_automation (entity_id, config_json) VALUES (?, ?)",
+                 (entity_id, json.dumps(cfg)))
+    conn.commit()
+    conn.close()
+    return cfg
+
+
+# --------------------------------------------------------------------------- logica
+def in_night(now: datetime, start: str, end: str) -> bool:
+    t = now.strftime("%H:%M")
+    return (start <= t < end) if start < end else (t >= start or t < end)
+
+
+def current_mode(dev: Dict[str, Any]) -> Optional[str]:
+    """Modalità attuale come stringa confrontabile: "off", "speed:2", "preset:night". None se non si sa."""
+    if dev.get("is_online") is False or dev.get("is_on") is None:
+        return None
+    if not dev.get("is_on"):
+        return "off"
+    if dev.get("preset_mode"):
+        return f"preset:{dev['preset_mode']}"
+    if dev.get("fan_speed_level"):
+        return f"speed:{dev['fan_speed_level']}"
+    return None
+
+
+def desired_mode(dev: Dict[str, Any], cfg: Dict[str, Any], now: datetime, humid_active: bool) -> Tuple[str, str, bool]:
+    """(modalità, motivo leggibile, umidità ancora alta). Funzione pura: tutta la logica sta qui."""
+    night = in_night(now, cfg["night_start"], cfg["night_end"])
+    hum = dev.get("humidity")
+    t_in, t_out = dev.get("temp_indoor"), dev.get("temp_outdoor")
+
+    if hum is not None:
+        humid_active = hum >= cfg["humidity_high"] or (humid_active and hum > cfg["humidity_low"])
+    if humid_active:
+        speed = cfg["humid_speed_night"] if night else cfg["humid_speed_day"]
+        return f"speed:{speed}", f"Umidità alta ({hum:.0f}%): velocità {speed}", True
+
+    presets = dev.get("preset_modes") or []
+    if (cfg["free_cooling"] and "free_cooling" in presets and t_in is not None and t_out is not None
+            and t_in >= cfg["fc_min_indoor"] and t_out <= t_in - cfg["fc_delta"]):
+        return "preset:free_cooling", f"Free cooling: dentro {t_in:.1f}°C, fuori {t_out:.1f}°C", False
+
+    if night:
+        if "night" in presets:
+            return "preset:night", f"Notte fino alle {cfg['night_end']}", False
+        return "speed:1", f"Notte fino alle {cfg['night_end']}", False
+    return f"speed:{cfg['day_speed']}", f"Giorno: velocità {cfg['day_speed']} fino alle {cfg['night_start']}", False
+
+
+def mode_label(mode: Optional[str]) -> str:
+    if not mode:
+        return "sconosciuta"
+    if mode == "off":
+        return "spenta"
+    kind, _, val = mode.partition(":")
+    if kind == "speed":
+        return f"velocità {val}"
+    return {"night": "Notte", "boost": "Boost", "free_cooling": "Free cooling"}.get(val, val)
+
+
+# --------------------------------------------------------------------------- esecuzione
+class VmcAutomation:
+    def __init__(self, hass=None):
+        self._hass = hass
+        self._running = False
+        # stato in memoria per ventola: ultimo comando, pausa manuale, isteresi umidità, motivo
+        self.state: Dict[str, Dict[str, Any]] = {}
+
+    @property
+    def hass(self):
+        if self._hass is None:
+            from backend.homeassistant_service import homeassistant_service
+            self._hass = homeassistant_service
+        return self._hass
+
+    def fans(self) -> List[Dict[str, Any]]:
+        return [d for d in self.hass.get_catalog_devices() if str(d.get("raw_id", "")).startswith("fan.") and d.get("is_vmc")]
+
+    def _st(self, eid: str) -> Dict[str, Any]:
+        return self.state.setdefault(eid, {"last_cmd": None, "last_cmd_at": None, "paused_until": None,
+                                           "humid": False, "reason": None, "desired": None, "error": None})
+
+    def resume(self, eid: str) -> None:
+        st = self._st(eid)
+        st["paused_until"] = None
+        st["last_cmd"] = None  # al prossimo giro rimanda la modalità giusta
+
+    def status(self, eid: str, now: Optional[datetime] = None) -> Dict[str, Any]:
+        now = now or datetime.now(settings.get_tz())
+        st = self._st(eid)
+        paused = st["paused_until"] and st["paused_until"] > now
+        return {
+            "config": get_config(eid),
+            "reason": st["reason"],
+            "desired": st["desired"],
+            "desired_label": mode_label(st["desired"]),
+            "paused_until": st["paused_until"].strftime("%H:%M") if paused else None,
+            "error": st["error"],
+        }
+
+    async def _apply(self, eid: str, mode: str) -> Dict[str, Any]:
+        kind, _, val = mode.partition(":")
+        if kind == "speed":
+            return await self.hass.call_service("fan", "set_percentage", eid, {"percentage": int(val) * 25})
+        return await self.hass.call_service("fan", "set_preset_mode", eid, {"preset_mode": val})
+
+    async def evaluate(self, dev: Dict[str, Any], now: datetime) -> Optional[str]:
+        """Decide e, se serve, invia il comando per una ventola. Ritorna la modalità inviata (o None)."""
+        eid = dev["raw_id"]
+        cfg = get_config(eid)
+        st = self._st(eid)
+        if not cfg["enabled"]:
+            st.update(reason=None, desired=None)
+            return None
+
+        mode, reason, st["humid"] = desired_mode(dev, cfg, now, st["humid"])
+        st.update(desired=mode, reason=reason)
+        cur = current_mode(dev)
+        if cur is None:
+            return None  # ventola offline o stato non ancora letto
+
+        # Cambio a mano: lo stato non è né quello che abbiamo mandato noi né quello che manderemmo
+        recent = st["last_cmd_at"] and (now - st["last_cmd_at"]).total_seconds() < CONFIRM_GRACE_SEC
+        if st["last_cmd"] and not recent and cur == st.get("prev") and cur != mode:
+            st["last_cmd"] = None  # ancora com'era prima del comando: non è arrivato, si rimanda
+        if st["last_cmd"] and cur not in (st["last_cmd"], mode) and not recent:
+            st["paused_until"] = now + timedelta(hours=cfg["pause_hours"])
+            st["last_cmd"] = None
+            logger.info("VMC %s cambiata a mano (%s): automazione in pausa fino alle %s",
+                        eid, cur, st["paused_until"].strftime("%H:%M"))
+        if st["paused_until"]:
+            if st["paused_until"] > now:
+                return None
+            st["paused_until"] = None
+
+        if cur == mode or (recent and st["last_cmd"] == mode):
+            st["last_cmd"] = mode
+            return None
+
+        if dev.get("auto") and dev.get("auto_entity_id"):
+            # L'Auto Helty deciderebbe da sola la velocità: la togliamo, comanda l'automazione
+            await self.hass.call_service("switch", "turn_off", dev["auto_entity_id"], refresh=False)
+        res = await self._apply(eid, mode)
+        if res.get("success"):
+            st.update(last_cmd=mode, last_cmd_at=now, prev=cur, error=None)
+            logger.info("VMC %s: %s -> %s (%s)", eid, mode_label(cur), mode_label(mode), reason)
+            return mode
+        st["error"] = res.get("error") or "comando non riuscito"
+        logger.warning("VMC %s: comando %s non riuscito: %s", eid, mode, st["error"])
+        return None
+
+    async def tick(self, now: Optional[datetime] = None) -> List[str]:
+        now = now or datetime.now(settings.get_tz())
+        sent = []
+        for dev in self.fans():
+            try:
+                if await self.evaluate(dev, now):
+                    sent.append(dev["raw_id"])
+            except Exception as e:  # una ventola che sbaglia non ferma le altre
+                logger.error("VMC %s: errore automazione: %s", dev.get("raw_id"), e)
+        return sent
+
+    async def worker_loop(self):
+        self._running = True
+        try:
+            init_table()
+        except Exception as e:
+            logger.error("VMC: impossibile preparare la tabella: %s", e)
+        await asyncio.sleep(30)  # lascia a Home Assistant il tempo di leggere gli stati
+        while self._running:
+            try:
+                await self.tick()
+            except asyncio.CancelledError:
+                break
+            except Exception as e:
+                logger.error("VMC: errore nel giro di automazione: %s", e)
+            await asyncio.sleep(TICK_SEC)
+
+    def stop(self):
+        self._running = False
+
+
+vmc_automation = VmcAutomation()

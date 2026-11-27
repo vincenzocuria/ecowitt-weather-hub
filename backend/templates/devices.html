@@ -1187,6 +1187,7 @@ function renderModalContent(deviceId) {
     }
 
     bodyEl.innerHTML = html;
+    if (dtype === 'fan') loadVmcAutomation(dev.raw_id);
 }
 
 // 0. Stazione Meteo Ecowitt & Sensori Wireless
@@ -1710,6 +1711,11 @@ function renderFanDetail(dev) {
             ${dev.auto ? `<p class="text-dim" style="font-size: 0.78rem; margin: 0.6rem 0 0;">In Auto la velocità la sceglie la VMC dai suoi sensori; interviene solo con umidità interna sopra il 65% e aria esterna più fresca di almeno 5 °C.</p>` : ''}` : ''}
         </div>
 
+        <div class="clima-options-section vmc-auto-box" id="vmc-auto-box" data-fan="${id}">
+            <span class="section-title">🤖 Automazione intelligente</span>
+            <p class="text-dim" style="font-size: 0.8rem; margin: 0.5rem 0 0;">Caricamento…</p>
+        </div>
+
         <div class="modal-telemetry-grid" style="margin-top: 1.25rem;">
             <div class="telemetry-card">
                 <span class="tel-label">🏠 Temp. Interna</span>
@@ -1755,6 +1761,108 @@ async function fanService(rawId, service, data, okMsg) {
         if (navigator.vibrate) navigator.vibrate(10);
         showToast(okMsg, 'success');
         setTimeout(() => { if (typeof refreshCurrentDeviceDetail === 'function') refreshCurrentDeviceDetail(); else fetchDevicesData(); }, 1500);
+    } catch (e) {
+        showToast('Errore di comunicazione: ' + (e.message || e), 'danger');
+    }
+}
+
+// Automazione intelligente VMC: giorno/notte, umidità alta, free cooling (backend/vmc_automation.py)
+async function loadVmcAutomation(rawId) {
+    const box = document.getElementById('vmc-auto-box');
+    if (!box || box.dataset.fan !== rawId) return;
+    try {
+        const resp = await fetch(`/api/vmc/automation/${encodeURIComponent(rawId)}`);
+        const st = await resp.json();
+        if (!resp.ok) throw new Error(st.error || resp.status);
+        renderVmcAutomation(box, rawId, st);
+    } catch (e) {
+        box.innerHTML = `<span class="section-title">🤖 Automazione intelligente</span><p class="text-danger" style="font-size: 0.8rem;">Non disponibile: ${rtEsc(e.message || e)}</p>`;
+    }
+}
+
+function renderVmcAutomation(box, rawId, st) {
+    const c = st.config || {};
+    const id = rtEsc(rawId);
+    let now = '';
+    if (c.enabled && st.paused_until) {
+        now = `<div class="vmc-auto-now is-paused">⏸️ In pausa fino alle <b>${rtEsc(st.paused_until)}</b>: l'hai cambiata a mano.
+                 <button type="button" class="btn btn-outline btn-sm" onclick="vmcAutomationResume('${id}')">Riprendi ora</button></div>`;
+    } else if (c.enabled && st.reason) {
+        now = `<div class="vmc-auto-now">▶️ Adesso: <b>${rtEsc(st.reason)}</b></div>`;
+    } else if (c.enabled) {
+        now = `<div class="vmc-auto-now">⏳ Attiva, in attesa dei dati della VMC…</div>`;
+    }
+    if (c.enabled && st.error) now += `<div class="vmc-auto-now text-danger">⚠️ Ultimo comando non riuscito: ${rtEsc(st.error)}</div>`;
+    const speedPills = (key, val) => [1, 2, 3, 4].map(n =>
+        `<button type="button" class="pill-opt ${val === n ? 'active' : ''}" onclick="vmcPickSpeed(this, '${key}', ${n})">${n}</button>`).join('');
+
+    box.innerHTML = `
+        <div class="vmc-auto-head">
+            <span class="section-title">🤖 Automazione intelligente</span>
+            <button type="button" class="btn ${c.enabled ? 'btn-danger' : 'btn-success'} btn-sm" onclick="vmcAutomationSave('${id}', {enabled: ${c.enabled ? 'false' : 'true'}})">${c.enabled ? 'Disattiva' : 'Attiva'}</button>
+        </div>
+        <p class="text-dim" style="font-size: 0.78rem; margin: 0.4rem 0 0;">Sempre accesa: di giorno velocità ${c.day_speed}, di notte modalità Notte, più veloce se l'umidità supera il ${Math.round(c.humidity_high)}%${c.free_cooling ? ', free cooling quando fuori è più fresco' : ''}. Se la cambi a mano si ferma per ${c.pause_hours} ore.</p>
+        ${now}
+        <details class="vmc-auto-settings">
+            <summary>Impostazioni</summary>
+            <span class="vmc-field-label">Velocità di giorno</span>
+            <div class="clima-pill-grid vmc-grid" data-key="day_speed" data-val="${c.day_speed}" style="grid-template-columns: repeat(4, 1fr);">${speedPills('day_speed', c.day_speed)}</div>
+            <div class="vmc-auto-row">
+                <label>🌙 Notte dalle <input type="time" id="vmc-night-start" value="${rtEsc(c.night_start)}"></label>
+                <label>alle <input type="time" id="vmc-night-end" value="${rtEsc(c.night_end)}"></label>
+            </div>
+            <div class="vmc-auto-row">
+                <label>💧 Umidità alta oltre <input type="number" id="vmc-hum" min="40" max="90" step="1" value="${Math.round(c.humidity_high)}"> %</label>
+            </div>
+            <div class="vmc-auto-row">
+                <label><input type="checkbox" id="vmc-fc" ${c.free_cooling ? 'checked' : ''}> 🍃 Free cooling (dentro oltre ${Math.round(c.fc_min_indoor)}°C e fuori più fresco)</label>
+            </div>
+            <button type="button" class="btn btn-primary btn-sm" style="margin-top: 0.6rem;" onclick="vmcAutomationSaveForm('${id}')">Salva impostazioni</button>
+        </details>`;
+}
+
+function vmcPickSpeed(btn, key, n) {
+    const grid = btn.parentElement;
+    grid.dataset.val = n;
+    grid.querySelectorAll('.pill-opt').forEach(b => b.classList.toggle('active', b === btn));
+}
+
+async function vmcAutomationSave(rawId, data) {
+    try {
+        const resp = await fetch(`/api/vmc/automation/${encodeURIComponent(rawId)}`, {
+            method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify(data)
+        });
+        const st = await resp.json().catch(() => ({}));
+        if (!resp.ok || st.success === false) return showToast(st.error || 'Impostazioni non salvate', 'danger');
+        const box = document.getElementById('vmc-auto-box');
+        if (box && box.dataset.fan === rawId) renderVmcAutomation(box, rawId, st);
+        showToast(data.enabled === false ? 'Automazione disattivata' : 'Automazione aggiornata', 'success');
+        setTimeout(fetchDevicesData, 2000);
+    } catch (e) {
+        showToast('Errore di comunicazione: ' + (e.message || e), 'danger');
+    }
+}
+
+function vmcAutomationSaveForm(rawId) {
+    const grid = document.querySelector('#vmc-auto-box [data-key="day_speed"]');
+    return vmcAutomationSave(rawId, {
+        day_speed: Number(grid ? grid.dataset.val : 2),
+        night_start: document.getElementById('vmc-night-start').value,
+        night_end: document.getElementById('vmc-night-end').value,
+        humidity_high: Number(document.getElementById('vmc-hum').value),
+        free_cooling: document.getElementById('vmc-fc').checked,
+    });
+}
+
+async function vmcAutomationResume(rawId) {
+    try {
+        const resp = await fetch(`/api/vmc/automation/${encodeURIComponent(rawId)}/resume`, { method: 'POST' });
+        const st = await resp.json().catch(() => ({}));
+        if (!resp.ok) return showToast(st.error || 'Non riesco a riprendere', 'danger');
+        const box = document.getElementById('vmc-auto-box');
+        if (box && box.dataset.fan === rawId) renderVmcAutomation(box, rawId, st);
+        showToast('Automazione ripresa', 'success');
+        setTimeout(fetchDevicesData, 2000);
     } catch (e) {
         showToast('Errore di comunicazione: ' + (e.message || e), 'danger');
     }

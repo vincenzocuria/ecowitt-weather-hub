@@ -9836,3 +9836,20 @@ html[data-theme] .rt-day.active, html[data-theme] .rt-seg button.active { backgr
 .rtset-item em { margin-left: auto; font-style: normal; font-size: .7rem; color: var(--text-dim); white-space: nowrap; }
 .rtset-item:has(input:not(:checked)) span { color: var(--text-dim); text-decoration: line-through; }
 .rtset-none { color: var(--text-dim); font-size: .82rem; margin: 0; }
+
+/* Automazione VMC nel pannello della ventola */
+.vmc-auto-box { margin-top: 1.25rem; }
+.vmc-auto-head { display: flex; align-items: center; justify-content: space-between; gap: 0.75rem; }
+.btn.btn-sm { padding: 0.35rem 0.8rem; font-size: 0.78rem; }
+.vmc-auto-now { margin-top: 0.6rem; font-size: 0.85rem; line-height: 1.4; }
+.vmc-auto-now.is-paused { display: flex; flex-wrap: wrap; align-items: center; gap: 0.5rem; }
+.vmc-auto-settings { margin-top: 0.75rem; font-size: 0.85rem; }
+.vmc-auto-settings summary { cursor: pointer; font-weight: 600; color: var(--accent); }
+.vmc-field-label { display: block; margin-top: 0.75rem; font-size: 0.78rem; color: var(--text-dim); }
+.vmc-auto-row { display: flex; flex-wrap: wrap; gap: 0.75rem; margin-top: 0.75rem; align-items: center; }
+.vmc-auto-row label { display: flex; align-items: center; gap: 0.4rem; }
+.vmc-auto-row input[type="time"], .vmc-auto-row input[type="number"] {
+    background: var(--surface, rgba(255,255,255,0.04)); color: var(--text); border: 1px solid rgba(127,127,127,0.3);
+    border-radius: 8px; padding: 0.3rem 0.45rem; font: inherit;
+}
+.vmc-auto-row input[type="number"] { width: 4.2rem; }
