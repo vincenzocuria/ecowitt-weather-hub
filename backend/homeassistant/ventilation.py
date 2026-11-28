@@ -46,8 +46,9 @@ def preset_label(preset: Optional[str]) -> Optional[str]:
 
 
 def is_auto_switch(state_obj: Dict[str, Any]) -> bool:
-    """Switch Auto delle VMC: compare dentro la scheda della ventola, non come presa a sé."""
-    return bool(state_obj.get("attributes", {}).get("vmc_auto"))
+    """Switch Auto/Pannello delle VMC: compaiono dentro la scheda della ventola, non come prese a sé."""
+    attrs = state_obj.get("attributes", {})
+    return bool(attrs.get("vmc_auto") or attrs.get("vmc_panel"))
 
 
 def is_vmc(entity_id: str, state_obj: Dict[str, Any]) -> bool:
@@ -118,6 +119,11 @@ def vmc_fields(entity_id: str, state_obj: Dict[str, Any], entities: Dict[str, Di
     auto_state = entities.get(auto_id)
     fields["auto_entity_id"] = auto_id if auto_state else None
     fields["auto"] = bool(auto_state and str(auto_state.get("state")).lower() == "on")
+    # Switch "Pannello" (display e LED): stato = ultimo comando inviato, di base acceso
+    panel_id = f"switch.{entity_id.split('.', 1)[1]}_pannello"
+    panel_state = entities.get(panel_id)
+    fields["panel_entity_id"] = panel_id if panel_state else None
+    fields["panel_on"] = not (panel_state and str(panel_state.get("state")).lower() == "off")
 
     parts = []
     if state_str in ("unavailable", "unknown"):

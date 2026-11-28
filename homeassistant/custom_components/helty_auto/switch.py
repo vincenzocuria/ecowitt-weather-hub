@@ -1,4 +1,4 @@
-"""Switch Auto per ogni VMC Helty Flow Cloud."""
+"""Switch Auto e Pannello (luci) per ogni VMC Helty Flow Cloud."""
 
 import logging
 from typing import Any
@@ -36,6 +36,7 @@ async def async_setup_platform(hass: HomeAssistant, config, async_add_entities: 
                     continue
                 added.add(serial)
                 new.append(HeltyAutoSwitch(coordinator, fan_id))
+                new.append(HeltyPanelSwitch(coordinator, fan_id))
         if new:
             async_add_entities(new)
         if not added:
@@ -56,21 +57,26 @@ async def async_setup_platform(hass: HomeAssistant, config, async_add_entities: 
         hass.bus.async_listen_once(EVENT_HOMEASSISTANT_STARTED, _add)
 
 
-class HeltyAutoSwitch(SwitchEntity, RestoreEntity):
-    """Modalità Auto della VMC: la velocità la sceglie l'unità dai suoi sensori."""
+class _HeltyCommandSwitch(SwitchEntity, RestoreEntity):
+    """Comando on/off della VMC che il cloud non permette di rileggere: lo stato è l'ultimo inviato."""
 
     _attr_assumed_state = True
     _attr_should_poll = False
-    _attr_icon = "mdi:fan-auto"
+    _suffix = ""
+    _label = ""
+    _cmd_on: Command
+    _cmd_off: Command
+    _default_on = False
+    _marker = ""
 
     def __init__(self, coordinator, fan_entity_id: str) -> None:
         self._coordinator = coordinator
         device = coordinator.device
-        self._attr_unique_id = f"{device.serial_number}_auto"
-        self._attr_name = f"{device.name} Auto"
-        self.entity_id = f"switch.{fan_entity_id.split('.', 1)[1]}_auto"
-        self._attr_is_on = False
-        self._attr_extra_state_attributes = {"vmc_auto": True, "fan_entity_id": fan_entity_id}
+        self._attr_unique_id = f"{device.serial_number}_{self._suffix}"
+        self._attr_name = f"{device.name} {self._label}"
+        self.entity_id = f"switch.{fan_entity_id.split('.', 1)[1]}_{self._suffix}"
+        self._attr_is_on = self._default_on
+        self._attr_extra_state_attributes = {self._marker: True, "fan_entity_id": fan_entity_id}
 
     async def async_added_to_hass(self) -> None:
         await super().async_added_to_hass()
@@ -81,9 +87,9 @@ class HeltyAutoSwitch(SwitchEntity, RestoreEntity):
     async def _send(self, on: bool) -> None:
         device = self._coordinator.device
         try:
-            await self._coordinator.client.send_command(device.board_serial, Command.AUTO_ON if on else Command.AUTO_OFF)
+            await self._coordinator.client.send_command(device.board_serial, self._cmd_on if on else self._cmd_off)
         except HeltyCloudError as err:
-            raise HomeAssistantError(f"Comando Auto non inviato: {err}") from err
+            raise HomeAssistantError(f"Comando {self._label} non inviato: {err}") from err
         self._attr_is_on = on
         self.async_write_ha_state()
 
@@ -92,3 +98,20 @@ class HeltyAutoSwitch(SwitchEntity, RestoreEntity):
 
     async def async_turn_off(self, **kwargs: Any) -> None:
         await self._send(False)
+
+
+class HeltyAutoSwitch(_HeltyCommandSwitch):
+    """Modalità Auto della VMC: la velocità la sceglie l'unità dai suoi sensori."""
+
+    _attr_icon = "mdi:fan-auto"
+    _suffix, _label, _marker = "auto", "Auto", "vmc_auto"
+    _cmd_on, _cmd_off = Command.AUTO_ON, Command.AUTO_OFF
+
+
+class HeltyPanelSwitch(_HeltyCommandSwitch):
+    """Pannello frontale della VMC: display e LED della velocità (spento = buio di notte)."""
+
+    _attr_icon = "mdi:led-on"
+    _suffix, _label, _marker = "pannello", "Pannello", "vmc_panel"
+    _cmd_on, _cmd_off = Command.PANEL_ON, Command.PANEL_OFF
+    _default_on = True
