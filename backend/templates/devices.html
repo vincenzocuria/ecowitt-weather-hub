@@ -1801,7 +1801,7 @@ function renderVmcAutomation(box, rawId, st) {
             <span class="section-title">🤖 Automazione intelligente</span>
             <button type="button" class="btn ${c.enabled ? 'btn-danger' : 'btn-success'} btn-sm" onclick="vmcAutomationSave('${id}', {enabled: ${c.enabled ? 'false' : 'true'}})">${c.enabled ? 'Disattiva' : 'Attiva'}</button>
         </div>
-        <p class="text-dim" style="font-size: 0.78rem; margin: 0.4rem 0 0;">Sempre accesa: di giorno velocità ${c.day_speed}, di notte modalità Notte${c.pre_night_min || c.post_night_min ? ` con una spinta a velocità ${c.boost_speed} prima e dopo` : ''}, più veloce se l'umidità supera il ${Math.round(c.humidity_high)}%${c.free_cooling ? ', free cooling quando fuori è più fresco' : ''}. Se la cambi a mano si ferma per ${c.pause_hours} ore.</p>
+        <p class="text-dim" style="font-size: 0.78rem; margin: 0.4rem 0 0;">Sempre accesa: di giorno velocità ${c.day_speed}, di notte modalità Notte${c.pre_night_min || c.post_night_min ? ` con una spinta a velocità ${c.boost_speed} prima e dopo` : ''}, più veloce se l'umidità supera il ${Math.round(c.humidity_high)}% e fuori l'aria è più secca (se non serve smette)${c.free_cooling ? ', free cooling quando fuori è più fresco' : ''}. Se la cambi a mano si ferma per ${c.pause_hours} ore.</p>
         ${now}
         <details class="vmc-auto-settings">
             <summary>Impostazioni</summary>

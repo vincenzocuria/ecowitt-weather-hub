@@ -2,7 +2,10 @@
 
 Le ventole restano accese H24; ogni minuto si decide la modalità giusta per ciascuna, in ordine
 di priorità:
-1. umidità alta (sopra la soglia, con isteresi) -> velocità alta (più bassa di notte, per il rumore)
+1. umidità alta (sopra la soglia, con isteresi) -> velocità alta (più bassa di notte, per il rumore),
+   ma solo se serve davvero: l'aria fuori deve essere più secca (punto di rugiada della stazione
+   Ecowitt) e la spinta deve far scendere l'umidità; se dopo un po' non scende, si lascia perdere
+   per qualche ora invece di girare a vuoto
 2. free cooling: dentro caldo e fuori più fresco -> aria fresca senza recupero di calore
 3. fascia notte -> modalità Notte (silenziosa)
 4. spinta prima e dopo la notte -> velocità più alta: si cambia l'aria della camera prima di
@@ -18,9 +21,10 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from typing import Any, Dict, List, Optional, Tuple
 
+from backend.analytics import calc_dew_point
 from backend.config import settings
 from backend.database import get_connection
 
@@ -32,7 +36,11 @@ DEFAULTS: Dict[str, Any] = {
     "night_start": "22:30",
     "night_end": "07:00",
     "humidity_high": 65.0,
-    "humidity_low": 58.0,     # sotto questa torna normale (isteresi)
+    "humidity_low": 62.0,     # sotto questa torna normale (isteresi)
+    "dew_margin": 1.0,        # spinta solo se fuori il punto di rugiada è almeno N gradi più basso
+    "humid_check_min": 120,   # dopo quanto si controlla se la spinta sta servendo...
+    "humid_min_drop": 2.0,    # ...cioè se l'umidità è scesa di almeno N punti
+    "humid_giveup_hours": 3,  # se non serve, velocità normale per N ore
     "humid_speed_day": 4,
     "humid_speed_night": 2,   # di notte niente rumore, anche con umidità alta
     "boost_speed": 3,         # spinta prima e dopo la notte
@@ -92,7 +100,7 @@ def save_config(entity_id: str, data: Dict[str, Any]) -> Dict[str, Any]:
     for key in ("night_start", "night_end"):
         if key in data:
             cfg[key] = _hhmm(data[key], cfg[key])
-    for key in ("pre_night_min", "post_night_min"):
+    for key in ("pre_night_min", "post_night_min", "humid_check_min"):
         if key in data:
             cfg[key] = int(_num(data[key], 0, 180, cfg[key]))
     for key in ("day_speed", "humid_speed_day", "humid_speed_night", "boost_speed"):
@@ -145,40 +153,57 @@ def current_mode(dev: Dict[str, Any]) -> Optional[str]:
     return None
 
 
-def desired_mode(dev: Dict[str, Any], cfg: Dict[str, Any], now: datetime, humid_active: bool) -> Tuple[str, str, bool]:
-    """(modalità, motivo leggibile, umidità ancora alta). Funzione pura: tutta la logica sta qui."""
-    night = in_night(now, cfg["night_start"], cfg["night_end"])
-    hum = dev.get("humidity")
-    t_in, t_out = dev.get("temp_indoor"), dev.get("temp_outdoor")
+def desired_mode(dev: Dict[str, Any], cfg: Dict[str, Any], now: datetime, humid_active: bool,
+                 outdoor_dew: Optional[float] = None, humid_blocked: bool = False) -> Tuple[str, str, bool]:
+    """(modalità, motivo leggibile, spinta umidità attiva). Funzione pura: tutta la logica sta qui.
 
+    outdoor_dew: punto di rugiada esterno (stazione meteo), None se non disponibile.
+    humid_blocked: la spinta per l'umidità è stata provata e non serviva, per ora niente spinta.
+    """
+    hum = dev.get("humidity")
+    note = ""
     if hum is not None:
         humid_active = hum >= cfg["humidity_high"] or (humid_active and hum > cfg["humidity_low"])
     if humid_active:
+        in_dew = calc_dew_point(dev.get("temp_indoor"), hum)
+        if humid_blocked:
+            note, humid_active = f" (umidità {hum:.0f}%: la spinta non la faceva scendere)", False
+        elif outdoor_dew is not None and in_dew is not None and outdoor_dew > in_dew - cfg["dew_margin"]:
+            note, humid_active = f" (umidità {hum:.0f}%, ma fuori l'aria è altrettanto umida)", False
+    mode, reason = _base_mode(dev, cfg, now, humid_active)
+    return mode, reason + note, humid_active
+
+
+def _base_mode(dev: Dict[str, Any], cfg: Dict[str, Any], now: datetime, humid_active: bool) -> Tuple[str, str]:
+    night = in_night(now, cfg["night_start"], cfg["night_end"])
+    hum = dev.get("humidity")
+    t_in, t_out = dev.get("temp_indoor"), dev.get("temp_outdoor")
+    if humid_active:
         speed = cfg["humid_speed_night"] if night else cfg["humid_speed_day"]
-        return f"speed:{speed}", f"Umidità alta ({hum:.0f}%): velocità {speed}", True
+        return f"speed:{speed}", f"Umidità alta ({hum:.0f}%): velocità {speed}"
 
     presets = dev.get("preset_modes") or []
     if (cfg["free_cooling"] and "free_cooling" in presets and t_in is not None and t_out is not None
             and t_in >= cfg["fc_min_indoor"] and t_out <= t_in - cfg["fc_delta"]):
-        return "preset:free_cooling", f"Free cooling: dentro {t_in:.1f}°C, fuori {t_out:.1f}°C", False
+        return "preset:free_cooling", f"Free cooling: dentro {t_in:.1f}°C, fuori {t_out:.1f}°C"
 
     if night:
         if "night" in presets:
-            return "preset:night", f"Notte fino alle {cfg['night_end']}", False
-        return "speed:1", f"Notte fino alle {cfg['night_end']}", False
+            return "preset:night", f"Notte fino alle {cfg['night_end']}"
+        return "speed:1", f"Notte fino alle {cfg['night_end']}"
 
     boost = cfg["boost_speed"]
     pre, post = cfg["pre_night_min"], cfg["post_night_min"]
     if in_window(now, _min(cfg["night_start"]) - pre, pre) and boost > cfg["day_speed"]:
-        return f"speed:{boost}", f"Ricambio prima della notte: velocità {boost} fino alle {cfg['night_start']}", False
+        return f"speed:{boost}", f"Ricambio prima della notte: velocità {boost} fino alle {cfg['night_start']}"
     if in_window(now, _min(cfg["night_end"]), post) and boost > cfg["day_speed"]:
         end = (_min(cfg["night_end"]) + post) % 1440
-        return f"speed:{boost}", f"Ricambio dopo la notte: velocità {boost} fino alle {end // 60:02d}:{end % 60:02d}", False
+        return f"speed:{boost}", f"Ricambio dopo la notte: velocità {boost} fino alle {end // 60:02d}:{end % 60:02d}"
     until = cfg["night_start"]
     if pre > 0 and boost > cfg["day_speed"]:
         m = (_min(cfg["night_start"]) - pre) % 1440
         until = f"{m // 60:02d}:{m % 60:02d}"
-    return f"speed:{cfg['day_speed']}", f"Giorno: velocità {cfg['day_speed']} fino alle {until}", False
+    return f"speed:{cfg['day_speed']}", f"Giorno: velocità {cfg['day_speed']} fino alle {until}"
 
 
 def mode_label(mode: Optional[str]) -> str:
@@ -212,7 +237,49 @@ class VmcAutomation:
 
     def _st(self, eid: str) -> Dict[str, Any]:
         return self.state.setdefault(eid, {"last_cmd": None, "last_cmd_at": None, "paused_until": None,
-                                           "humid": False, "reason": None, "desired": None, "error": None})
+                                           "humid": False, "humid_since": None, "humid_start": None,
+                                           "humid_giveup": None, "reason": None, "desired": None, "error": None})
+
+    @staticmethod
+    def outdoor_dew(now: datetime) -> Optional[float]:
+        """Punto di rugiada esterno dalla stazione Ecowitt (None se manca o è vecchio di oltre un'ora)."""
+        try:
+            from backend.database import get_latest_reading
+            r = get_latest_reading() or {}
+            ts = r.get("timestamp")
+            if ts:
+                t = datetime.fromisoformat(str(ts).replace("Z", "+00:00"))
+                if t.tzinfo is None:
+                    t = t.replace(tzinfo=timezone.utc)  # la stazione salva in UTC
+                if abs((now - t).total_seconds()) > 3600:
+                    return None
+            dew = r.get("dew_point_c")
+            return float(dew) if dew is not None else calc_dew_point(r.get("temp_c"), r.get("humidity"))
+        except Exception as e:
+            logger.debug("VMC: punto di rugiada esterno non disponibile: %s", e)
+            return None
+
+    def _humidity_mode(self, dev: Dict[str, Any], cfg: Dict[str, Any], st: Dict[str, Any], now: datetime,
+                       outdoor_dew: Optional[float]) -> Tuple[str, str]:
+        """Decide la modalità e controlla se la spinta per l'umidità sta servendo."""
+        blocked = bool(st["humid_giveup"] and st["humid_giveup"] > now)
+        mode, reason, humid = desired_mode(dev, cfg, now, st["humid"], outdoor_dew, blocked)
+        hum = dev.get("humidity")
+        if humid and hum is not None:
+            if st["humid_since"] is None:
+                st["humid_since"], st["humid_start"] = now, hum
+            elif (now - st["humid_since"]).total_seconds() >= cfg["humid_check_min"] * 60:
+                if hum > st["humid_start"] - cfg["humid_min_drop"]:
+                    st["humid_giveup"] = now + timedelta(hours=cfg["humid_giveup_hours"])
+                    logger.info("VMC %s: umidità ferma al %.0f%% nonostante la spinta, velocità normale fino alle %s",
+                                dev["raw_id"], hum, st["humid_giveup"].strftime("%H:%M"))
+                    mode, reason, humid = desired_mode(dev, cfg, now, st["humid"], outdoor_dew, True)
+                else:  # sta scendendo: si continua e si ricontrolla più avanti
+                    st["humid_since"], st["humid_start"] = now, hum
+        if not humid:
+            st["humid_since"] = st["humid_start"] = None
+        st["humid"] = humid
+        return mode, reason
 
     def resume(self, eid: str) -> None:
         st = self._st(eid)
@@ -247,7 +314,7 @@ class VmcAutomation:
             st.update(reason=None, desired=None)
             return None
 
-        mode, reason, st["humid"] = desired_mode(dev, cfg, now, st["humid"])
+        mode, reason = self._humidity_mode(dev, cfg, st, now, self.outdoor_dew(now))
         st.update(desired=mode, reason=reason)
         cur = current_mode(dev)
         if cur is None:

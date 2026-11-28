@@ -2837,13 +2837,33 @@ def test_vmc_automation_modes_and_manual_pause():
     assert V.desired_mode(base, cfg, at(8, 0), False)[1].endswith("21:30")
     assert V.desired_mode(base, dict(cfg, night_start="00:30"), at(23, 45), False)[0] == "speed:3"
     assert V.desired_mode(base, dict(cfg, pre_night_min=0), at(22, 0), False)[0] == "speed:2"
-    assert V.desired_mode(dict(base, humidity=61.0), cfg, day, True)[0] == "speed:4"
-    assert V.desired_mode(dict(base, humidity=57.0), cfg, day, True)[0] == "speed:2"
+    assert V.desired_mode(dict(base, humidity=63.0), cfg, day, True)[0] == "speed:4"
+    assert V.desired_mode(dict(base, humidity=61.0), cfg, day, True)[0] == "speed:2"
+    # niente spinta se fuori l'aria è altrettanto umida (dentro 21°C/67% -> rugiada ~14.6°C)
+    assert V.desired_mode(humid, cfg, day, False, outdoor_dew=10.0)[0] == "speed:4"
+    m, why, h = V.desired_mode(humid, cfg, day, False, outdoor_dew=14.0)
+    assert (m, h) == ("speed:2", False) and "altrettanto umida" in why
+    assert V.desired_mode(humid, cfg, night, False, outdoor_dew=14.0)[0] == "preset:night"
+    assert V.desired_mode(humid, cfg, day, False, humid_blocked=True)[0] == "speed:2"
     # free cooling: dentro caldo e fuori più fresco, ma non se l'umidità è alta
     hot = dict(base, temp_indoor=26.0, temp_outdoor=22.0)
     assert V.desired_mode(hot, cfg, night, False)[0] == "preset:free_cooling"
     assert V.desired_mode(dict(hot, temp_outdoor=25.0), cfg, day, False)[0] == "speed:2"
     assert V.desired_mode(dict(hot, humidity=70.0), cfg, day, False)[0] == "speed:4"
+
+    # la spinta che non fa scendere l'umidità viene abbandonata dopo humid_check_min
+    auto0 = V.VmcAutomation(hass=None)
+    st0 = auto0._st("fan.x")
+    dev_h = dict(humid, raw_id="fan.x")
+    assert auto0._humidity_mode(dev_h, cfg, st0, day, None)[0] == "speed:4"
+    assert auto0._humidity_mode(dev_h, cfg, st0, day + timedelta(minutes=60), None)[0] == "speed:4"
+    m, why = auto0._humidity_mode(dev_h, cfg, st0, day + timedelta(minutes=121), None)
+    assert m == "speed:2" and "non la faceva scendere" in why and st0["humid_giveup"]
+    assert auto0._humidity_mode(dev_h, cfg, st0, day + timedelta(hours=5, minutes=5), None)[0] == "speed:4"
+    # se invece scende, continua
+    st1 = auto0._st("fan.y")
+    auto0._humidity_mode(dict(dev_h, raw_id="fan.y"), cfg, st1, day, None)
+    assert auto0._humidity_mode(dict(dev_h, raw_id="fan.y", humidity=64.5), cfg, st1, day + timedelta(minutes=121), None)[0] == "speed:4"
 
     class FakeHass:
         def __init__(self): self.dev, self.calls = dict(base, fan_speed_level=4), []
