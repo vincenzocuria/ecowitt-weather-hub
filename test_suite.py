@@ -30,7 +30,7 @@ from backend.database import (
 from backend.forecast_service import forecast_service
 from backend.alert_engine import engine
 from backend.notifier import notifier
-from unittest.mock import MagicMock
+from unittest.mock import MagicMock, patch
 
 # Disabilita completamente l'invio di notifiche reali su smartphone durante i test unitari
 notifier.send_alert = MagicMock(return_value={"success": True})
@@ -2246,11 +2246,63 @@ class TestHourlyForecast(unittest.TestCase):
         first = datetime.strptime(res["hourly_next_36h"][0]["iso_time"], "%Y-%m-%dT%H:%M")
         self.assertEqual(first, self.now.replace(minute=0, second=0, microsecond=0))
 
-    def test_rain_probability_takes_max_across_models(self):
+    def test_three_models_use_median_so_one_wet_model_is_not_enough(self):
+        from backend.forecast_service import ForecastService
+        models = ["a", "b", "c"]
+        section = {"time": ["t0", "t1"],
+                   "precipitation_a": [0.0, 2.0], "precipitation_b": [0.0, 3.0], "precipitation_c": [6.0, 0.0],
+                   "precipitation_probability_a": [5, 80], "precipitation_probability_b": [10, 90], "precipitation_probability_c": [95, 20],
+                   "weathercode_a": [3, 61], "weathercode_b": [2, 63], "weathercode_c": [65, 3],
+                   "temperature_2m_a": [10.0, 10.0], "temperature_2m_b": [11.0, 11.0], "temperature_2m_c": [15.0, None]}
+        m = ForecastService._merge_models(section, ["precipitation", "precipitation_probability", "weathercode", "temperature_2m"],
+                                          models, "precipitation", ["precipitation_probability"])
+        self.assertEqual(m["precipitation"], [0.0, 2.0])          # un solo modello piovoso non basta
+        self.assertEqual(m["precipitation_probability"], [10, 80])
+        self.assertEqual(m["weathercode"], [3, 61])               # codice del modello "mediano"
+        self.assertEqual(m["temperature_2m"], [12.0, 10.5])       # media dei disponibili
+        self.assertEqual(m["precipitation_max"], [6.0, 3.0])
+
+    def test_temperature_calibration_shifts_hourly_and_daily(self):
+        start = (self.now + timedelta(days=1)).replace(hour=0, minute=0, second=0, microsecond=0)
+        raw = self._raw(start, hours=24)
+        day = start.strftime("%Y-%m-%d")
+        raw["daily"] = {"time": [day], "temperature_2m_max_icon_seamless": [15.4], "temperature_2m_max_ecmwf_ifs025": [15.2],
+                        "temperature_2m_min_icon_seamless": [14.8], "temperature_2m_min_ecmwf_ifs025": [14.6]}
+        # Modelli più freddi della stazione: ICON di 1 °C sempre, ECMWF di 3 °C alle 13
+        bias = {"icon_seamless": {h: -1.0 for h in range(24)}, "ecmwf_ifs025": {13: -3.0}}
+        with patch("backend.forecast_calibration.forecast_calibration.get_bias", return_value=bias):
+            res = self.fs._process_open_meteo_payload(raw)
+        self.assertTrue(res["temp_calibrated"])
+        by_hour = {h["hour_label"]: h["temp_c"] for h in res["hourly_all"]}
+        self.assertEqual(by_hour["10:00"], 15.5)                  # (16 + 15) / 2
+        self.assertEqual(by_hour["13:00"], 17.0)                  # (16 + 18) / 2
+        d = res["daily"][0]
+        self.assertEqual(d["temp_max"], 17.3)                     # 15.3 dei modelli + 2.0 di spostamento
+        self.assertEqual(d["temp_min"], 14.7)                     # la minima non viene spostata
+        with patch("backend.forecast_calibration.forecast_calibration.get_bias", return_value={}):
+            self.assertFalse(self.fs._process_open_meteo_payload(raw)["temp_calibrated"])
+
+    def test_hourly_bias_needs_enough_samples_and_is_clamped(self):
+        from backend.forecast_calibration import compute_hourly_bias, MIN_SAMPLES_PER_HOUR
+        tz = settings.get_tz()
+        times, model, station = [], [], {}
+        for d in range(MIN_SAMPLES_PER_HOUR):
+            for hour, delta in ((6, -1.5), (12, -9.0)):
+                t = datetime(2026, 11, 1 + d, hour, tzinfo=timezone.utc)
+                times.append(t.strftime("%Y-%m-%dT%H:%M")); model.append(10.0); station[t] = 10.0 - delta
+        t = datetime(2026, 11, 1, 20, tzinfo=timezone.utc)      # una sola misura: ora non corretta
+        times.append(t.strftime("%Y-%m-%dT%H:%M")); model.append(10.0); station[t] = 12.0
+        bias = compute_hourly_bias(times, model, station, tz)
+        self.assertEqual(bias[datetime(2026, 11, 1, 6, tzinfo=timezone.utc).astimezone(tz).hour], -1.5)
+        self.assertEqual(bias[datetime(2026, 11, 1, 12, tzinfo=timezone.utc).astimezone(tz).hour], -4.0)
+        self.assertEqual(len(bias), 2)
+
+    def test_two_models_rain_and_probability_are_averaged(self):
         start = self.now.replace(minute=0, second=0, microsecond=0)
-        res = self.fs._process_open_meteo_payload(self._raw(start, icon_rain=0.0, ecmwf_rain=1.8, icon_prob=5, ecmwf_prob=90))
+        with patch("backend.forecast_calibration.forecast_calibration.get_bias", return_value={}):
+            res = self.fs._process_open_meteo_payload(self._raw(start, icon_rain=0.0, ecmwf_rain=1.8, icon_prob=5, ecmwf_prob=90))
         h = res["hourly_next_36h"][1]
-        self.assertEqual(h["rain_prob_pct"], 90)
+        self.assertEqual(h["rain_prob_pct"], 47)
         self.assertEqual(h["rain_mm"], 0.9)
         self.assertEqual(h["rain_mm_max"], 1.8)
         self.assertTrue(h["models_disagree"])

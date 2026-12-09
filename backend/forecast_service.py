@@ -3,6 +3,7 @@ import json
 import time
 import logging
 import math
+import statistics
 from datetime import datetime, timezone, timedelta
 from typing import Dict, Any, Optional, List
 import requests
@@ -213,10 +214,10 @@ class ForecastService:
         """
         Combina in un'unica serie le variabili restituite da Open-Meteo per più modelli
         (chiavi "<variabile>_<modello>"). Regole:
-        - probabilità di pioggia: massimo tra i modelli (un modello che prevede pioggia
-          non deve essere annullato da uno che non la vede);
-        - weathercode: quello del modello più piovoso se piove (>= 0.2 mm), altrimenti
-          quello del primo modello;
+        - pioggia e probabilità di pioggia: mediana tra i modelli. Sul confronto con la
+          stazione la media (e ancor più il massimo) annunciava pioggia più del doppio dei
+          giorni reali: con la mediana serve l'accordo della maggioranza dei modelli;
+        - weathercode: quello del modello la cui pioggia è più vicina al valore combinato;
         - is_day / direzione vento: primo valore disponibile;
         - altre variabili: media dei modelli disponibili.
         Aggiunge "<precip_var>_max"/"_min" (estremi tra i modelli) e "models_used".
@@ -239,13 +240,19 @@ class ForecastService:
                 vals = [s[i] for s in ss if i < len(s) and s[i] is not None]
                 if not vals:
                     out.append(None)
-                elif var in prob_vars:
-                    out.append(max(vals))
+                elif var == precip_var or var in prob_vars:
+                    out.append(statistics.median(vals))
                 elif var == "weathercode":
-                    precs = [(s[i] if i < len(s) and s[i] is not None else -1.0) for s in precip_series]
-                    if len(precs) == len(ss) and precs and max(precs) >= 0.2:
-                        code = ss[precs.index(max(precs))][i]
-                        out.append(code if code is not None else vals[0])
+                    # Modelli che per questo istante hanno sia il codice sia la pioggia
+                    pairs = [(c[i], p[i]) for c, p in zip(ss, precip_series)
+                             if i < len(c) and i < len(p) and c[i] is not None and p[i] is not None]
+                    if len(precip_series) == len(ss) and pairs:
+                        target = statistics.median(p for _, p in pairs)
+                        # A parità di distanza vince un modello coerente col valore combinato
+                        # (piovoso se piove, asciutto se no)
+                        wet = target >= 0.2
+                        same = [cp for cp in pairs if (cp[1] >= 0.2) == wet] or pairs
+                        out.append(min(same, key=lambda cp: abs(cp[1] - target))[0])
                     else:
                         out.append(vals[0])
                 elif var in ("is_day", "winddirection_10m"):
@@ -264,6 +271,53 @@ class ForecastService:
         ]
         merged["models_used"] = len(precip_series)
         return merged
+
+    @staticmethod
+    def _calibrate_hourly(hourly: Dict[str, Any], models: List[str]) -> Dict[str, Any]:
+        """
+        Toglie alle temperature orarie di ogni modello il suo scarto sistematico rispetto alla
+        stazione (per ora locale, vedi forecast_calibration). Restituisce una copia; se non c'è
+        ancora una calibrazione restituisce l'originale.
+        """
+        from backend.forecast_calibration import forecast_calibration
+        bias = forecast_calibration.get_bias(models)
+        if not bias:
+            return hourly
+        hours_of_day: List[Optional[int]] = []
+        for t in hourly.get("time") or []:
+            try:
+                hours_of_day.append(int(str(t)[11:13]))
+            except ValueError:
+                hours_of_day.append(None)
+        out = dict(hourly)
+        applied = False
+        for m in models:
+            b = bias.get(m)
+            if not b:
+                continue
+            for var in ("temperature_2m", "apparent_temperature"):
+                key = f"{var}_{m}"
+                if key not in hourly:
+                    key = var if len(models) == 1 and var in hourly else None
+                if key is None:
+                    continue
+                out[key] = [
+                    None if v is None else v - b.get(h, 0.0)
+                    for v, h in zip(hourly[key], hours_of_day)
+                ]
+                applied = True
+        if applied:
+            out["_temp_calibrated"] = True
+        return out
+
+    @staticmethod
+    def _daily_extremes(hourly: Dict[str, Any]) -> Dict[str, Dict[str, float]]:
+        """Massima e minima per data ricavate dalle temperature orarie combinate."""
+        by_day: Dict[str, List[float]] = {}
+        for t, v in zip(hourly.get("time") or [], hourly.get("temperature_2m") or []):
+            if v is not None:
+                by_day.setdefault(str(t)[:10], []).append(v)
+        return {d: {"max": max(v), "min": min(v)} for d, v in by_day.items() if len(v) >= 20}
 
     def _download_open_meteo(self, now: float) -> None:
         lat = settings.LATITUDE
@@ -300,8 +354,19 @@ class ForecastService:
         models = self._models()
         daily_raw = self._merge_models(raw.get("daily", {}), DAILY_VARS, models,
                                        "precipitation_sum", ["precipitation_probability_max"])
-        hourly_raw = self._merge_models(raw.get("hourly", {}), HOURLY_VARS, models,
+        hourly_src = raw.get("hourly", {})
+        hourly_cal = self._calibrate_hourly(hourly_src, models)
+        temp_calibrated = bool(hourly_cal.get("_temp_calibrated"))
+        hourly_raw = self._merge_models(hourly_cal, HOURLY_VARS, models,
                                         "precipitation", ["precipitation_probability"])
+        # Massima giornaliera: quella dei modelli più lo spostamento portato dalla calibrazione.
+        # La minima resta quella dei modelli: sul confronto con la stazione era già centrata
+        # (scarto ~0 °C) e correggerla la peggiorava.
+        daily_shift: Dict[str, Dict[str, float]] = {}
+        if temp_calibrated:
+            before = self._daily_extremes(self._merge_models(hourly_src, ["temperature_2m"], models, "precipitation", []))
+            after = self._daily_extremes(hourly_raw)
+            daily_shift = {d: {"max": after[d]["max"] - before[d]["max"]} for d in after if d in before}
 
         daily_times = daily_raw.get("time", [])
         daily_codes = daily_raw.get("weathercode", [])
@@ -341,7 +406,8 @@ class ForecastService:
             prob_pct = int(daily_prob[i]) if i < len(daily_prob) and daily_prob[i] is not None else 0
             rain_mm = round(daily_precip[i], 1) if i < len(daily_precip) and daily_precip[i] is not None else 0.0
 
-            if code in DOWNGRADABLE_RAIN_CODES and prob_pct < 20 and rain_mm < 0.2:
+            # Giorno: qualche decimo di millimetro con probabilità minima non merita l'icona di pioggia
+            if code in DOWNGRADABLE_RAIN_CODES and prob_pct < 20 and rain_mm < 0.5:
                 code = 2
 
             w_info = self.get_wmo_info(code)
@@ -353,6 +419,10 @@ class ForecastService:
             except Exception:
                 normal = None
 
+            shift = daily_shift.get(d_str, {})
+            t_max = daily_max_t[i] + shift.get("max", 0.0) if i < len(daily_max_t) and daily_max_t[i] is not None else None
+            t_min = daily_min_t[i] + shift.get("min", 0.0) if i < len(daily_min_t) and daily_min_t[i] is not None else None
+
             days_list.append({
                 "date": d_str,
                 "ensemble": ensemble_days.get(d_str),
@@ -363,8 +433,8 @@ class ForecastService:
                 "icon": w_info["icon"],
                 "condition": w_info["text"],
                 "desc": w_info["desc"],
-                "temp_max": round(daily_max_t[i], 1) if i < len(daily_max_t) and daily_max_t[i] is not None else None,
-                "temp_min": round(daily_min_t[i], 1) if i < len(daily_min_t) and daily_min_t[i] is not None else None,
+                "temp_max": round(t_max, 1) if t_max is not None else None,
+                "temp_min": round(t_min, 1) if t_min is not None else None,
                 "rain_sum_mm": rain_mm,
                 "rain_prob_pct": prob_pct,
                 "wind_max_kmh": round(daily_wind[i], 1) if i < len(daily_wind) and daily_wind[i] is not None else 0.0,
@@ -470,6 +540,8 @@ class ForecastService:
             "updated_at": fetched_at or settings.now_local().strftime("%Y-%m-%d %H:%M:%S"),
             "fetched_at": fetched_at,
             "is_stale": age_s is not None and age_s > STALE_FORECAST_SECONDS,
+            # Temperature corrette con lo scarto modello-stazione degli ultimi 30 giorni
+            "temp_calibrated": temp_calibrated,
             "daily": days_list,
             # Nome storico: contiene le prossime 48 ore a partire dall'ora corrente.
             "hourly_next_36h": hours_list,
@@ -513,7 +585,8 @@ class ForecastService:
 
         t_max, t_min = extreme("temp_c", max), extreme("temp_c", min)
         wind_max, gust_max = extreme("wind_kmh", max), extreme("wind_gust_kmh", max)
-        rain_total = round(sum(h["rain_mm"] for h in hours), 1)
+        # Totale del giorno: quello giornaliero combinato (la somma delle mediane orarie lo sottostima)
+        rain_total = max(round(sum(h["rain_mm"] for h in hours), 1), day.get("rain_sum_mm") or 0.0)
 
         # Fasce di pioggia (ore consecutive con almeno 0.2 mm)
         spells, cur = [], None

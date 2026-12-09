@@ -71,8 +71,11 @@ class Settings:
     TIMEZONE: str = os.getenv("TIMEZONE", os.getenv("TZ", "Europe/Rome"))
 
     # Modelli Open-Meteo combinati per le previsioni (separati da virgola).
-    # Con più modelli: probabilità pioggia = massimo, valori numerici = media.
-    FORECAST_MODELS: str = os.getenv("FORECAST_MODELS", "icon_seamless,ecmwf_ifs025")
+    # Con più modelli: pioggia e probabilità = mediana (un solo modello "bagnato" non basta),
+    # altri valori numerici = media. ICON-2I copre solo i primi 3 giorni: oltre restano gli altri due.
+    FORECAST_MODELS: str = os.getenv("FORECAST_MODELS", "italia_meteo_arpae_icon_2i,icon_seamless,ecmwf_ifs025")
+    # Corregge le temperature previste con lo scarto modello-stazione degli ultimi 30 giorni
+    FORECAST_CALIBRATION_ENABLED: bool = os.getenv("FORECAST_CALIBRATION_ENABLED", "true").lower() in ("true", "1", "yes")
 
     # Condizioni del mare (Open-Meteo Marine). Coordinate del punto di mare: di default la stazione,
     # Open-Meteo usa poi la cella di mare più vicina.
