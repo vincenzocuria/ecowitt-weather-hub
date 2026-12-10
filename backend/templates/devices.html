@@ -84,6 +84,9 @@
         <button class="filter-chip" data-filter="health">
             <span>🩺 Salute & Cardio</span>
         </button>
+        <button class="filter-chip" data-filter="network">
+            <span>🌐 Rete</span>
+        </button>
     </div>
 
     <!-- GRIGLIA A MATTONCINI DEI DISPOSITIVI -->
@@ -206,6 +209,9 @@
                                 <span class="metric-tag tag-temp">❤️ {{ dev.health_data.heart.rate_bpm if dev.health_data and dev.health_data.heart else '--' }} bpm</span>
                                 <span class="metric-tag tag-solar">🔥 {{ dev.health_data.calories.total_kcal|int if dev.health_data and dev.health_data.calories and dev.health_data.calories.total_kcal else '--' }} kcal</span>
                             {% endif %}
+                        {% elif dev.category == 'network' %}
+                            <span class="metric-tag {{ 'tag-info' if dev.is_online else 'tag-dim' }}">{{ dev.status_text }}</span>
+                            <a class="btn btn-outline" style="padding: 3px 8px; font-size: 0.72rem;" href="{{ dev.admin_url }}" target="_blank" rel="noopener noreferrer" onclick="event.stopPropagation();">🔗 Apri</a>
                         {% elif dev.category == 'presence' and dev.battery_pct is number %}
                             <span class="metric-tag tag-batt">🔋 {{ dev.battery_pct }}%</span>
                         {% else %}
@@ -1103,6 +1109,11 @@ function getDeviceType(dev) {
         return 'sensor';
     }
 
+    // 14. Apparati di rete (router, switch) con link di amministrazione
+    if (cat === 'network') {
+        return 'network';
+    }
+
     // 0. Stazione Meteo Ecowitt & Sensori WH57 / WH51
     if (cat === 'weather' || dev.ecosystem === 'ecowitt' || dev.id.startsWith('ecowitt_')) {
         return 'weather';
@@ -1175,6 +1186,9 @@ function renderModalContent(deviceId) {
         case 'sensor':
             html = renderSensorDetail(dev);
             break;
+        case 'network':
+            html = renderNetworkDetail(dev);
+            break;
         default:
             html = renderGenericDetail(dev);
             break;
@@ -1182,7 +1196,7 @@ function renderModalContent(deviceId) {
 
     // Aggiungi sezione Programmazione & Timer SOLO per dispositivi idonei
     const schedulableTypes = ['plug', 'switch', 'light', 'climate', 'fan', 'shutter', 'irrigation'];
-    if (schedulableTypes.includes(dtype) || (dev.can_toggle && !['weather', 'scale', 'health', 'presence', 'energy', 'sensor'].includes(dtype))) {
+    if (schedulableTypes.includes(dtype) || (dev.can_toggle && !['weather', 'scale', 'health', 'presence', 'energy', 'sensor', 'network'].includes(dtype))) {
         html += renderDeviceScheduleBox(dev);
     }
 
@@ -2479,6 +2493,33 @@ function renderAtonDetail(dev) {
 }
 
 // 14. Fallback Generico Pulito
+// Apparato di rete: stato di raggiungibilità e link alla pagina di amministrazione
+function renderNetworkDetail(dev) {
+    const online = dev.is_online !== false;
+    const box = document.createElement('div');
+    box.innerHTML = `
+        <div class="modal-telemetry-grid">
+            <div class="telemetry-card">
+                <span class="tel-label">Stato</span>
+                <span class="tel-val ${online ? 'text-success' : 'text-danger'}">${online ? 'Raggiungibile 🟢' : 'Non raggiungibile 🔴'}</span>
+            </div>
+            <div class="telemetry-card">
+                <span class="tel-label">Indirizzo</span>
+                <span class="tel-val" data-net-host></span>
+            </div>
+        </div>
+        <div style="margin-top: 1.25rem; text-align: center;">
+            <a class="btn btn-action-primary" data-net-link target="_blank" rel="noopener noreferrer">🔗 Apri pagina di amministrazione</a>
+            <p style="margin-top: 0.75rem; font-size: 0.8rem; opacity: 0.7;">Il link funziona solo dalla rete di casa.</p>
+        </div>
+    `;
+    box.querySelector('[data-net-host]').textContent = dev.host || '';
+    if (/^https?:\/\//i.test(dev.admin_url || '')) {
+        box.querySelector('[data-net-link]').setAttribute('href', dev.admin_url);
+    }
+    return box.innerHTML;
+}
+
 function renderGenericDetail(dev) {
     const isOn = dev.is_on;
     const pW = dev.power_w;

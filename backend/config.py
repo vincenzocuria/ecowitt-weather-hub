@@ -203,6 +203,9 @@ class Settings:
     HASS_TOKEN: str = os.getenv("HASS_TOKEN", "")
     HASS_POLL_INTERVAL_SEC: int = int(os.getenv("HASS_POLL_INTERVAL_SEC", "15"))
 
+    # Apparati di rete mostrati in Casa con il link di amministrazione: "Nome|URL;Nome|URL"
+    NETWORK_DEVICES: str = os.getenv("NETWORK_DEVICES", "Router Omada ER7206|https://192.168.1.1")
+
 settings = Settings()
 
 

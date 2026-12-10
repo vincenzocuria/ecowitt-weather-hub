@@ -957,6 +957,27 @@ class TestEcowittHub(unittest.TestCase):
         self.assertTrue(dry_syn["optimal"])
 
 
+    def test_network_devices_parse_and_catalog_entry(self):
+        from backend import network_devices as nd
+
+        parsed = nd.parse_network_devices(
+            "Router|https://192.168.1.1; Senza url ; Script|javascript:alert(1); NAS|http://192.168.1.250:8080/cgi"
+        )
+        self.assertEqual([d["name"] for d in parsed], ["Router", "NAS"])
+        self.assertEqual((parsed[0]["host"], parsed[0]["port"]), ("192.168.1.1", 443))
+        self.assertEqual(parsed[1]["port"], 8080)
+
+        nd._reachability_cache.clear()
+        with patch.object(nd.socket, "create_connection", side_effect=OSError("giù")) as conn:
+            devs = nd.get_network_catalog_devices("Router|https://192.168.1.1")
+            nd.get_network_catalog_devices("Router|https://192.168.1.1")
+        self.assertEqual(conn.call_count, 1, "Il controllo di raggiungibilità va tenuto in cache")
+        self.assertEqual(devs[0]["id"], "net_192_168_1_1")
+        self.assertEqual(devs[0]["category"], "network")
+        self.assertFalse(devs[0]["is_online"])
+        self.assertEqual(devs[0]["admin_url"], "https://192.168.1.1")
+        nd._reachability_cache.clear()
+
     def test_devices_deduplication(self):
         from backend.routers.devices import build_devices_catalog
         from backend.homeassistant_service import homeassistant_service

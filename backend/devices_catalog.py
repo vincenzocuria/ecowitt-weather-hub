@@ -24,6 +24,7 @@ from backend.homeassistant_service import homeassistant_service
 from backend.thinq_service import thinq_service
 from backend.device_scheduler import device_scheduler
 from backend.helpers import format_lightning_time_italian
+from backend.network_devices import get_network_catalog_devices
 
 
 logger = logging.getLogger("weather_hub.devices_catalog")
@@ -259,6 +260,12 @@ def build_devices_catalog() -> Dict[str, Any]:
                     "swing_horizontal": d.get("rotate_left_right", False),
                     "raw": d,
                 })
+
+    # 2b. Apparati di rete (router, switch) con link alla pagina di amministrazione
+    try:
+        devices.extend(get_network_catalog_devices(settings.NETWORK_DEVICES))
+    except Exception as e:
+        logger.warning(f"Errore aggiunta apparati di rete al catalogo: {e}")
 
     # 3. Applica eventuali alias/nomi personalizzati salvati dall'utente
     try:
