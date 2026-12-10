@@ -32,7 +32,7 @@ def build_alert_catalog() -> List[Dict[str, Any]]:
             ("forecast_hazard", "⚠️", "Meteo particolare previsto",
              f"Per oggi (e dalle 15 per domani): minima ≤ {_fmt(s.FORECAST_COLD_ATTENTION_C)} °C, massima ≥ {_fmt(s.FORECAST_HEAT_ATTENTION_C)} °C, "
              f"raffiche ≥ {_fmt(s.FORECAST_GUST_ATTENTION_KMH)} km/h, pioggia ≥ {_fmt(s.FORECAST_RAIN_DAY_ATTENTION_MM)} mm al giorno "
-             f"o ≥ {_fmt(s.FORECAST_RAIN_HOUR_ATTENTION_MM)} mm in un'ora, temporali, neve, temperature lontane dalla media", "normal"),
+             f"o ≥ {_fmt(s.FORECAST_RAIN_HOUR_ATTENTION_MM)} mm in un'ora, temporali, neve, temperature lontane dalla media. Livello forte: priorità alta; estremo: urgente, suona anche di notte", "normal"),
             ("wind_spike", "💨", "Raffica anomala", f"Raffica ≥ {_fmt(s.GUST_SPIKE_THRESHOLD_KMH)} km/h", "high"),
             ("freeze", "❄️", "Gelo", f"Temperatura ≤ {_fmt(s.TEMP_FREEZE_THRESHOLD_C)} °C", "high"),
             ("heatwave", "🔥", "Caldo estremo", f"Temperatura ≥ {_fmt(s.TEMP_HEAT_THRESHOLD_C)} °C", "normal"),

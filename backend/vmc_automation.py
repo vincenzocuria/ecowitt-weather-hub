@@ -162,7 +162,10 @@ def desired_mode(dev: Dict[str, Any], cfg: Dict[str, Any], now: datetime, humid_
     """
     hum = dev.get("humidity")
     note = ""
-    if hum is not None:
+    if hum is None:
+        # Sensore non disponibile: senza una lettura la spinta non si può giustificare né misurare
+        humid_active = False
+    else:
         humid_active = hum >= cfg["humidity_high"] or (humid_active and hum > cfg["humidity_low"])
     if humid_active:
         in_dew = calc_dew_point(dev.get("temp_indoor"), hum)

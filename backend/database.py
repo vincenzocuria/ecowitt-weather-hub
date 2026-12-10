@@ -533,12 +533,15 @@ def get_pressure_trend(current_hpa: Optional[float]) -> Dict[str, Any]:
 
     conn = get_connection()
     cursor = conn.cursor()
-    target_time = (datetime.now(timezone.utc) - timedelta(hours=3)).isoformat()
+    now_utc = datetime.now(timezone.utc)
+    target_time = (now_utc - timedelta(hours=3)).isoformat()
+    # Dopo un buco di dati l'ultima lettura utile può essere di molte ore prima: non è un trend a 3 ore
+    min_time = (now_utc - timedelta(hours=4)).isoformat()
     cursor.execute("""
         SELECT pressure_rel_hpa FROM weather_records
-        WHERE timestamp <= ? AND pressure_rel_hpa IS NOT NULL
+        WHERE timestamp >= ? AND timestamp <= ? AND pressure_rel_hpa IS NOT NULL
         ORDER BY timestamp DESC LIMIT 1
-    """, (target_time,))
+    """, (min_time, target_time))
     row = cursor.fetchone()
     conn.close()
 

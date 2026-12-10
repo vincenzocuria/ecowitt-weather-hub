@@ -1020,8 +1020,13 @@ class TestEcowittHub(unittest.TestCase):
 
         self.assertEqual(days[0]["hazards"], [], "Alle 20:30 il caldo e la pioggia della giornata sono già passati")
         self.assertEqual([h["type"] for h in days[1]["hazards"]], ["wind", "swing"])
-        top = upcoming_hazards(days)[0]
+        top = upcoming_hazards(days, _dt(2026, 7, 20, 20, 30))[0]
         self.assertEqual((top["type"], top["level"], top["day_name"]), ("wind", 3, "Domani"))
+
+        # Dopo mezzanotte la cache parte ancora da ieri: ieri non va segnalato come "oggi"
+        attach_hazards(days, hours, _dt(2026, 7, 21, 0, 10))
+        self.assertEqual(days[0]["hazards"], [])
+        self.assertEqual(upcoming_hazards(days, _dt(2026, 7, 21, 0, 10))[0]["date"], "2026-07-21")
 
     def test_forecast_hazard_alert_is_sent_once_and_again_only_if_worse(self):
         from backend.alert_engine import AlertEngine
@@ -1033,7 +1038,9 @@ class TestEcowittHub(unittest.TestCase):
             quiet = {"type": "uv", "level": 1, "level_label": "Attenzione", "icon": "☀️", "title": "UV molto alto",
                      "detail": "", "notify": False}
             today = settings.now_local().strftime("%Y-%m-%d")
-            return {"is_stale": False, "daily": [{"date": today, "hazards": [hz, quiet]}]}
+            yesterday = (settings.now_local() - timedelta(days=1)).strftime("%Y-%m-%d")
+            return {"is_stale": False, "daily": [{"date": yesterday, "hazards": [dict(hz, type="rain")]},
+                                                 {"date": today, "hazards": [hz, quiet]}]}
 
         eng = AlertEngine.__new__(AlertEngine)
         eng.notified_forecast_hazards = {"2020-01-01:wind": 2}
@@ -1055,6 +1062,112 @@ class TestEcowittHub(unittest.TestCase):
             eng.check_forecast_hazards()
         self.assertEqual(send.call_count, 1, "Se il fenomeno peggiora si avvisa di nuovo")
         self.assertEqual(send.call_args.kwargs["priority"], "urgent")
+
+    def test_climate_turn_on_keeps_last_mode_or_follows_room_temperature(self):
+        from backend.homeassistant.controllers import pick_climate_on_mode
+
+        split = {"attributes": {"hvac_modes": ["off", "cool", "heat", "dry", "fan_only"], "current_temperature": 17.5}}
+        self.assertEqual(pick_climate_on_mode(split), "heat", "Stanza fredda: si riaccende in riscaldamento")
+        self.assertEqual(pick_climate_on_mode(split, "dry"), "dry", "L'ultima modalità usata ha la precedenza")
+        split["attributes"]["current_temperature"] = 27.0
+        self.assertEqual(pick_climate_on_mode(split), "cool")
+        thermostat = {"attributes": {"hvac_modes": ["off", "heat"], "current_temperature": 26.0}}
+        self.assertEqual(pick_climate_on_mode(thermostat, "cool"), "heat", "Mai una modalità che l'apparecchio non ha")
+        self.assertEqual(pick_climate_on_mode({}), "cool")
+
+    def test_turn_all_never_touches_ventilation_units(self):
+        from backend.routers.devices import _is_protected_device
+
+        self.assertTrue(_is_protected_device({"raw_id": "fan.vmc_soggiorno", "name": "VMC Soggiorno", "type": "fan"}))
+        self.assertTrue(_is_protected_device({"raw_id": "switch.frigo", "name": "Presa frigo"}))
+        self.assertFalse(_is_protected_device({"raw_id": "climate.cucina", "name": "Clima cucina"}))
+
+    def test_vmc_drops_humidity_boost_when_sensor_is_missing(self):
+        from backend import vmc_automation as V
+
+        cfg = dict(V.DEFAULTS)
+        dev = {"humidity": None, "temp_indoor": 21.0, "temp_outdoor": 12.0, "preset_modes": ["night"]}
+        mode, _reason, active = V.desired_mode(dev, cfg, datetime(2026, 12, 10, 15, 0), True)
+        self.assertFalse(active)
+        self.assertFalse(mode.startswith(f"speed:{cfg['humid_speed_day']}") and cfg["humid_speed_day"] != 2)
+
+    def test_pressure_trend_ignores_a_reading_older_than_the_3h_window(self):
+        import sqlite3
+        from backend import database as db
+
+        def conn_with(hours_ago):
+            conn = sqlite3.connect(":memory:")
+            conn.row_factory = sqlite3.Row
+            conn.execute("CREATE TABLE weather_records (timestamp TEXT, pressure_rel_hpa REAL)")
+            ts = (datetime.now(timezone.utc) - timedelta(hours=hours_ago)).isoformat()
+            conn.execute("INSERT INTO weather_records VALUES (?, ?)", (ts, 1020.0))
+            return conn
+
+        with patch.object(db, "get_connection", side_effect=lambda: conn_with(9)):
+            self.assertFalse(db.get_pressure_trend(1015.0)["is_storm_alert"], "9 ore fa non è un calo in 3 ore")
+        with patch.object(db, "get_connection", side_effect=lambda: conn_with(3.2)):
+            self.assertTrue(db.get_pressure_trend(1015.0)["is_storm_alert"])
+
+    def test_freeze_and_uv_alert_once_per_episode(self):
+        from backend.alert_engine import AlertEngine
+
+        eng = AlertEngine()
+        eng._save_state = lambda: None
+        eng.last_freeze_alert = eng.last_uv_alert = 0.0
+        eng.freeze_notified_temp, eng.last_uv_alert_day = None, ""
+        sent = []
+        with patch("backend.alert_engine.notifier.send_alert", side_effect=lambda **kw: sent.append(kw["alert_type"])):
+            t0 = time.time()
+            eng._check_temperatures({"temp_c": 0.5}, t0)
+            eng._check_temperatures({"temp_c": 0.2}, t0 + 3 * 3600)      # stessa gelata, 3 ore dopo
+            self.assertEqual(sent, ["freeze"])
+            eng._check_temperatures({"temp_c": -2.0}, t0 + 6 * 3600)     # peggiora di oltre 2 °C
+            self.assertEqual(sent, ["freeze", "freeze"])
+            eng._check_temperatures({"temp_c": 6.0}, t0 + 12 * 3600)     # episodio finito
+            eng._check_temperatures({"temp_c": 0.8}, t0 + 30 * 3600)     # notte dopo
+            self.assertEqual(sent, ["freeze", "freeze", "freeze"])
+
+    def test_offline_alert_waits_after_startup(self):
+        from backend.alert_engine import AlertEngine
+        from backend import alert_engine as ae
+
+        eng = AlertEngine()
+        eng._save_state = lambda: None
+        eng.is_station_offline = False
+        offline = {"status": "offline", "seconds_ago": 1800}
+        with patch.object(ae, "get_station_status", return_value=offline), \
+             patch.object(ae.notifier, "send_alert") as send:
+            eng.check_offline_watchdog()
+            self.assertEqual(send.call_count, 0, "Appena avviato non si dà la stazione per persa")
+            eng._started_at = time.time() - 3600
+            eng.check_offline_watchdog()
+            self.assertEqual(send.call_count, 1)
+
+    def test_civil_protection_alert_is_not_repeated_at_midnight(self):
+        from backend.alert_engine import AlertEngine
+        from backend import alert_engine as ae
+
+        orange = {"level": "ARANCIONE", "severity": 2, "label": "Allerta arancione", "icon": "🟠", "active_hazards": []}
+        green = {"level": "VERDE", "severity": 0, "label": "Nessuna allerta", "icon": "🟢", "active_hazards": []}
+        pending = {"level": "ATTESA", "severity": 0, "label": "In attesa", "icon": "⏳", "active_hazards": []}
+        eng = AlertEngine()
+        eng._save_state = lambda: None
+        eng.cp_notified_days, eng.last_notified_cp_key = {}, ""
+        day1 = datetime(2026, 11, 3, 16, 0, tzinfo=timezone.utc)
+
+        def run(now, today, tomorrow):
+            eng._last_cp_check_time = 0.0
+            data = {"status": "success", "bulletin_id": "b1", "zone_name": "Zona", "today": today, "tomorrow": tomorrow}
+            with patch("backend.civil_protection_service.civil_protection_service.fetch_alerts", return_value=data), \
+                 patch("backend.config.settings.now_local", return_value=now), \
+                 patch.object(ae.notifier, "send_alert") as send:
+                eng.check_civil_protection_alerts()
+            return send.call_count
+
+        self.assertEqual(run(day1, green, orange), 1)
+        self.assertEqual(run(day1 + timedelta(hours=9), orange, pending), 0, "Stesso bollettino dopo mezzanotte")
+        red = dict(orange, level="ROSSA", severity=3)
+        self.assertEqual(run(day1 + timedelta(hours=10), red, pending), 1, "Se peggiora si avvisa di nuovo")
 
     def test_network_devices_parse_and_catalog_entry(self):
         from backend import network_devices as nd

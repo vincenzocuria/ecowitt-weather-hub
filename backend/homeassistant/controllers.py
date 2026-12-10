@@ -25,11 +25,40 @@ TUYA_ID_MAP = {
 from .media import find_wake_button, supports_turn_on
 
 
+# Sotto questa temperatura ambiente un climatizzatore riacceso senza altre indicazioni parte in riscaldamento
+CLIMATE_HEAT_BELOW_C = 21.0
+
+
+def pick_climate_on_mode(entity: Dict[str, Any], last_mode: Optional[str] = None) -> str:
+    """
+    Modalità con cui accendere un climatizzatore: l'ultima usata se nota, altrimenti caldo o
+    freddo in base alla temperatura della stanza, sempre tra le modalità che l'apparecchio ha.
+    """
+    attrs = entity.get("attributes") or {}
+    modes = [m for m in (attrs.get("hvac_modes") or []) if m != "off"]
+    if not modes:
+        return last_mode or "cool"
+    if last_mode in modes:
+        return last_mode
+    room = attrs.get("current_temperature")
+    try:
+        cold_room = room is not None and float(room) < CLIMATE_HEAT_BELOW_C
+    except (TypeError, ValueError):
+        cold_room = False
+    order = ("heat", "heat_cool", "auto", "cool") if cold_room else ("cool", "heat_cool", "auto", "heat")
+    for m in order:
+        if m in modes:
+            return m
+    return modes[0]
+
+
 class DeviceController:
     """Controller per l'esecuzione di comandi su entità Home Assistant."""
 
     def __init__(self, client: HomeAssistantClient):
         self.client = client
+        # Ultima modalità attiva di ogni climatizzatore, vista al momento dello spegnimento
+        self._last_hvac_mode: Dict[str, str] = {}
 
     def find_entity_by_tuya_id(self, device_id: str) -> Optional[str]:
         """Mappa un vecchio ID Tuya o nome dispositivo alla corrispondente entità Home Assistant."""
@@ -84,10 +113,15 @@ class DeviceController:
             service = "open_cover" if target_state else "close_cover"
             return await self.client.call_service(domain, service, clean_id)
         elif domain == "climate":
+            entity = (self.client.entities or {}).get(clean_id) or {}
             if not target_state:
+                # Ricorda la modalità in uso, per riaccendere nella stessa
+                if entity.get("state") not in (None, "off", "unavailable", "unknown"):
+                    self._last_hvac_mode[clean_id] = entity["state"]
                 return await self.client.call_service("climate", "set_hvac_mode", clean_id, {"hvac_mode": "off"})
             else:
-                return await self.client.call_service("climate", "set_hvac_mode", clean_id, {"hvac_mode": "cool"})
+                mode = pick_climate_on_mode(entity, self._last_hvac_mode.get(clean_id))
+                return await self.client.call_service("climate", "set_hvac_mode", clean_id, {"hvac_mode": mode})
         elif domain == "media_player":
             if not target_state:
                 return await self.client.call_service(domain, "turn_off", clean_id)

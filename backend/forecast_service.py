@@ -548,7 +548,7 @@ class ForecastService:
             "temp_calibrated": temp_calibrated,
             "daily": days_list,
             # Fenomeni particolari di oggi e domani, dal più grave
-            "hazards": upcoming_hazards(days_list),
+            "hazards": upcoming_hazards(days_list, now_dt),
             # Nome storico: contiene le prossime 48 ore a partire dall'ora corrente.
             "hourly_next_36h": hours_list,
             # Tutte le ore dei 7 giorni: usate dal dettaglio per giorno (non inviate da /api/forecast)

@@ -103,6 +103,13 @@ class AlertEngine:
 
         # Protezione Civile states
         self.last_notified_cp_key: str = ""
+        # Protezione Civile: livello già notificato per ogni data (YYYY-MM-DD)
+        self.cp_notified_days: Dict[str, int] = {}
+        # Gelo, caldo e UV: una notifica per episodio, non una a ogni cooldown
+        self.freeze_notified_temp: Optional[float] = None
+        self.heat_notified_temp: Optional[float] = None
+        self.last_uv_alert_day: str = ""
+        self._started_at = time.time()
         self._last_cp_check_time: float = 0.0
 
         # Carica lo stato persistente da disco o DB
@@ -181,6 +188,10 @@ class AlertEngine:
                 "active_learning_cycle_id": self.active_learning_cycle_id,
                 "learning_monitoring_until": self.learning_monitoring_until,
                 "last_notified_cp_key": self.last_notified_cp_key,
+                "cp_notified_days": self.cp_notified_days,
+                "freeze_notified_temp": self.freeze_notified_temp,
+                "heat_notified_temp": self.heat_notified_temp,
+                "last_uv_alert_day": self.last_uv_alert_day,
                 "soil_dry_active": self.soil_dry_active,
                 "soil_wet_active": self.soil_wet_active,
             }
@@ -262,6 +273,10 @@ class AlertEngine:
                 self.active_learning_cycle_id = data.get("active_learning_cycle_id", self.active_learning_cycle_id)
                 self.learning_monitoring_until = data.get("learning_monitoring_until", self.learning_monitoring_until)
                 self.last_notified_cp_key = data.get("last_notified_cp_key", self.last_notified_cp_key)
+                self.cp_notified_days = data.get("cp_notified_days", self.cp_notified_days) or {}
+                self.freeze_notified_temp = data.get("freeze_notified_temp", self.freeze_notified_temp)
+                self.heat_notified_temp = data.get("heat_notified_temp", self.heat_notified_temp)
+                self.last_uv_alert_day = data.get("last_uv_alert_day", self.last_uv_alert_day)
                 loaded_from_disk = True
                 logger.info("[ALERT-STATE] Cache stato allarmi caricata con successo da disco.")
             except Exception as e:
@@ -570,9 +585,11 @@ class AlertEngine:
 
         # E. Indice UV Estremo
         uv = data.get("uv_index")
-        if uv is not None and uv >= settings.UV_EXTREME_THRESHOLD:
+        uv_day = settings.now_local().strftime("%Y-%m-%d")
+        if uv is not None and uv >= settings.UV_EXTREME_THRESHOLD and self.last_uv_alert_day != uv_day:
             if (now - self.last_uv_alert) >= (settings.ANOMALY_ALERT_COOLDOWN_MIN * 60):
                 self.last_uv_alert = now
+                self.last_uv_alert_day = uv_day
                 self._save_state()
                 notifier.send_alert(
                     alert_type="uv_extreme",
@@ -738,9 +755,19 @@ class AlertEngine:
         if temp is None:
             return
 
+        # Fine episodio: la temperatura è rientrata di almeno 1,5 °C oltre la soglia
+        if self.freeze_notified_temp is not None and temp >= settings.TEMP_FREEZE_THRESHOLD_C + 1.5:
+            self.freeze_notified_temp = None
+            self._save_state()
+        if self.heat_notified_temp is not None and temp <= settings.TEMP_HEAT_THRESHOLD_C - 1.5:
+            self.heat_notified_temp = None
+            self._save_state()
+
         if temp <= settings.TEMP_FREEZE_THRESHOLD_C:
-            if (now - self.last_freeze_alert) >= (settings.TEMP_ALERT_COOLDOWN_MIN * 60):
+            worse = self.freeze_notified_temp is None or temp <= self.freeze_notified_temp - 2.0
+            if worse and (now - self.last_freeze_alert) >= (settings.TEMP_ALERT_COOLDOWN_MIN * 60):
                 self.last_freeze_alert = now
+                self.freeze_notified_temp = temp
                 self._save_state()
                 notifier.send_alert(
                     alert_type="freeze",
@@ -750,8 +777,10 @@ class AlertEngine:
                     extra_data={"temp_c": str(temp)}
                 )
         elif temp >= settings.TEMP_HEAT_THRESHOLD_C:
-            if (now - self.last_heat_alert) >= (settings.TEMP_ALERT_COOLDOWN_MIN * 60):
+            worse = self.heat_notified_temp is None or temp >= self.heat_notified_temp + 2.0
+            if worse and (now - self.last_heat_alert) >= (settings.TEMP_ALERT_COOLDOWN_MIN * 60):
                 self.last_heat_alert = now
+                self.heat_notified_temp = temp
                 self._save_state()
                 notifier.send_alert(
                     alert_type="heatwave",
@@ -861,8 +890,14 @@ class AlertEngine:
         """
         now = time.time()
         status_info = get_station_status()
-        
+
+        # Appena avviato l'hub l'ultima lettura è vecchia quanto il fermo: prima di dare la
+        # stazione per persa si aspetta che abbia avuto il tempo di farsi sentire.
+        in_startup_grace = (now - getattr(self, "_started_at", 0.0)) < settings.STATION_OFFLINE_TIMEOUT_MIN * 60
+
         if status_info["status"] == "offline":
+            if not self.is_station_offline and in_startup_grace:
+                return
             if not self.is_station_offline:
                 self.is_station_offline = True
                 mins = max(1, (status_info.get("seconds_ago") or 0) // 60)
@@ -966,13 +1001,17 @@ class AlertEngine:
             forecast = forecast_service.fetch_open_meteo()
             if not forecast or forecast.get("is_stale"):
                 return
-            days = (forecast.get("daily") or [])[:2]
             now_local = settings.now_local()
             today_str = now_local.strftime("%Y-%m-%d")
+            tomorrow_str = (now_local + timedelta(days=1)).strftime("%Y-%m-%d")
             changed = False
 
-            for idx, day in enumerate(days):
+            # Si guarda la data, non la posizione: dopo mezzanotte la cache può partire ancora da ieri
+            for day in forecast.get("daily") or []:
                 date_str = day.get("date")
+                if date_str not in (today_str, tomorrow_str):
+                    continue
+                idx = 0 if date_str == today_str else 1
                 # Domani si annuncia dal pomeriggio: prima la previsione cambia ancora troppo
                 if idx == 1 and now_local.hour < 15:
                     continue
@@ -1041,22 +1080,24 @@ class AlertEngine:
             today = data.get("today", {})
             tomorrow = data.get("tomorrow", {})
             
-            # Chiave univoca dell'ultimo bollettino e stato notificato
+            # Livello già notificato per ogni data: a mezzanotte "domani" diventa "oggi" e lo
+            # stesso bollettino non deve suonare una seconda volta.
+            today_d = settings.now_local().date()
+            today_iso, tomorrow_iso = today_d.isoformat(), (today_d + timedelta(days=1)).isoformat()
+            notified = dict(getattr(self, "cp_notified_days", None) or {})
+            new_today = today.get("severity", 0) >= min_sev and today.get("severity", 0) > int(notified.get(today_iso, 0))
+            new_tomorrow = tomorrow.get("severity", 0) >= min_sev and tomorrow.get("severity", 0) > int(notified.get(tomorrow_iso, 0))
             current_alert_key = f"{bulletin_id}_{today.get('level')}_{tomorrow.get('level')}"
-            if getattr(self, "last_notified_cp_key", "") == current_alert_key:
-                return
 
-            # Controlla se c'è almeno un'allerta sopra la soglia minima per oggi o domani
-            send_alert = False
+            # Controlla se c'è almeno un'allerta nuova o peggiorata per oggi o domani
+            send_alert = new_today or new_tomorrow
             alert_msgs = []
 
-            if today.get("severity", 0) >= min_sev:
-                send_alert = True
+            if send_alert and today.get("severity", 0) >= min_sev:
                 haz = ", ".join(today.get("active_hazards", [])) or today.get("label", "")
                 alert_msgs.append(f"📅 OGGI ({data.get('today_date_str', '')}): {today.get('icon')} {today.get('label')} [{haz}]")
 
-            if tomorrow.get("severity", 0) >= min_sev:
-                send_alert = True
+            if send_alert and tomorrow.get("severity", 0) >= min_sev:
                 haz_tom = ", ".join(tomorrow.get("active_hazards", [])) or tomorrow.get("label", "")
                 alert_msgs.append(f"📅 DOMANI ({data.get('tomorrow_date_str', '')}): {tomorrow.get('icon')} {tomorrow.get('label')} [{haz_tom}]")
 
@@ -1073,10 +1114,13 @@ class AlertEngine:
                     tags=["warning", "rotating_light"]
                 )
 
-                self.last_notified_cp_key = current_alert_key
-                self._save_state()
+                notified[today_iso] = max(int(notified.get(today_iso, 0)), today.get("severity", 0))
+                notified[tomorrow_iso] = max(int(notified.get(tomorrow_iso, 0)), tomorrow.get("severity", 0))
                 logger.info(f"[CIVIL-PROTECTION] Notifica allerta inviata per bollettino {bulletin_id} ({zone_name})")
-            else:
+
+            notified = {d: s for d, s in notified.items() if d >= today_iso}
+            if notified != (getattr(self, "cp_notified_days", None) or {}) or getattr(self, "last_notified_cp_key", "") != current_alert_key:
+                self.cp_notified_days = notified
                 self.last_notified_cp_key = current_alert_key
                 self._save_state()
 
@@ -2176,6 +2220,8 @@ class AlertEngine:
             if not self.is_irrigating:
                 self.is_irrigating = True
                 self.irrigation_started_at = now
+                # Valvola aperta a mano o da un timer: vale comunque come irrigazione fatta
+                self.last_irrigation_start_time = now
                 self.irrigation_active_device_id = dev_id
                 self._save_state()
 

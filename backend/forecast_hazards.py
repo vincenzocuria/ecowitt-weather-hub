@@ -181,6 +181,11 @@ def attach_hazards(days: List[Dict[str, Any]], all_hours: List[Dict[str, Any]], 
     today_str = now_dt.strftime("%Y-%m-%d")
     prev: Optional[Dict[str, Any]] = None
     for day in days:
+        # Subito dopo mezzanotte la previsione in cache parte ancora da ieri: i giorni passati non si segnalano
+        if str(day.get("date") or "") < today_str:
+            day["hazards"] = []
+            prev = day
+            continue
         try:
             day["hazards"] = detect_day_hazards(day, by_date.get(day.get("date"), []), prev,
                                                 partial=day.get("date") == today_str)
@@ -189,10 +194,11 @@ def attach_hazards(days: List[Dict[str, Any]], all_hours: List[Dict[str, Any]], 
         prev = day
 
 
-def upcoming_hazards(days: List[Dict[str, Any]], max_days: int = 2) -> List[Dict[str, Any]]:
+def upcoming_hazards(days: List[Dict[str, Any]], now_dt: datetime, max_days: int = 2) -> List[Dict[str, Any]]:
     """Fenomeni di oggi e domani, ognuno con il giorno a cui si riferisce, dal più grave."""
+    today_str = now_dt.strftime("%Y-%m-%d")
     out = []
-    for day in (days or [])[:max_days]:
+    for day in [d for d in (days or []) if str(d.get("date") or "") >= today_str][:max_days]:
         for h in day.get("hazards") or []:
             out.append(dict(h, date=day.get("date"), day_name=day.get("day_name")))
     out.sort(key=lambda h: -h["level"])

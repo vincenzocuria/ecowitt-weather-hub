@@ -664,6 +664,9 @@ def api_cancel_schedule(task_id: str):
 PROTECTED_DEVICE_KEYWORDS = ("cisterna", "frigo", "freezer", "congelatore", "router", "modem", "allarme", "alarm")
 
 def _is_protected_device(dev: Dict[str, Any]) -> bool:
+    # Le VMC restano accese sempre: non si spengono né accendono in blocco
+    if dev.get("type") == "fan" or str(dev.get("raw_id", "")).startswith("fan."):
+        return True
     text = f"{dev.get('raw_id', '')} {dev.get('id', '')} {dev.get('name', '')}".lower()
     return any(k in text for k in PROTECTED_DEVICE_KEYWORDS)
 
