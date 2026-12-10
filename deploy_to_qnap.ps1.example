@@ -15,7 +15,7 @@ Write-Host " Ecowitt Weather Hub su QNAP ($qnapIp)" -ForegroundColor Cyan
 Write-Host "==========================================================" -ForegroundColor Cyan
 
 Write-Host "1. Creazione cartella remota su QNAP ($remotePath)..." -ForegroundColor Yellow
-ssh -i $sshKey -p $qnapPort -o StrictHostKeyChecking=accept-new "$qnapUser@$qnapIp" "mkdir -p $remotePath/backend $remotePath/data"
+ssh -i $sshKey -p $qnapPort -o StrictHostKeyChecking=accept-new "$qnapUser@$qnapIp" "mkdir -p $remotePath/backend $remotePath/backups/db"
 
 if ($LASTEXITCODE -ne 0) {
     Write-Host "Errore di connessione SSH." -ForegroundColor Red
@@ -25,11 +25,15 @@ if ($LASTEXITCODE -ne 0) {
 Write-Host "2. Trasferimento file su QNAP..." -ForegroundColor Yellow
 $scriptDir = Split-Path -Parent $MyInvocation.MyCommand.Path
 scp -O -i $sshKey -P $qnapPort -r "$scriptDir/backend" "$qnapUser@${qnapIp}:$remotePath/"
+if ($LASTEXITCODE -ne 0) { Write-Host "Errore: trasferimento dei file sul NAS fallito. Deploy interrotto." -ForegroundColor Red; exit 1 }
 scp -O -i $sshKey -P $qnapPort "$scriptDir/docker-compose.yml" "$qnapUser@${qnapIp}:$remotePath/"
+if ($LASTEXITCODE -ne 0) { Write-Host "Errore: trasferimento dei file sul NAS fallito. Deploy interrotto." -ForegroundColor Red; exit 1 }
 scp -O -i $sshKey -P $qnapPort "$scriptDir/.env" "$qnapUser@${qnapIp}:$remotePath/"
+if ($LASTEXITCODE -ne 0) { Write-Host "Errore: trasferimento dei file sul NAS fallito. Deploy interrotto." -ForegroundColor Red; exit 1 }
 
 # Solo l'app meteo: Home Assistant e il tunnel Cloudflare restano attivi (--no-deps)
 Write-Host "3. Riavvio dell'app meteo (ecowitt-hub)..." -ForegroundColor Yellow
 ssh -i $sshKey -p $qnapPort "$qnapUser@$qnapIp" "cd $remotePath && $composeBin up -d --force-recreate --no-deps ecowitt-hub"
+if ($LASTEXITCODE -ne 0) { Write-Host "Errore: riavvio del container ecowitt-hub fallito. Deploy interrotto." -ForegroundColor Red; exit 1 }
 
 Write-Host "DEPLOY COMPLETATO!" -ForegroundColor Green

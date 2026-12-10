@@ -23,7 +23,7 @@ def _set_cached_analytics(key: str, val: Any):
     _analytics_cache[key] = (time.time(), val)
 
 from backend.config import settings
-from backend.ecowitt_parser import parse_ecowitt_payload
+from backend.ecowitt_parser import parse_ecowitt_payload, drop_implausible_values
 from backend.alert_engine import engine
 from backend.database import get_wind_samples
 from backend.database import (
@@ -59,6 +59,9 @@ router = APIRouter(tags=["Weather & Analytics"])
 def process_weather_data(raw_data: dict):
     try:
         parsed = parse_ecowitt_payload(raw_data)
+        dropped = drop_implausible_values(parsed)
+        if dropped:
+            logger.warning("Lettura con valori impossibili scartati: %s", ", ".join(dropped))
         record_id = save_reading(parsed)
         logger.info(f"Salvata lettura ID {record_id} da {parsed.get('station_model')} ({parsed.get('timestamp')})")
         engine.evaluate(parsed)

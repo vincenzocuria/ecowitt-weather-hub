@@ -2335,7 +2335,7 @@ _WEATHER_DOWNSAMPLE_COLUMNS = [
     ("pressure_abs_hpa", "ROUND(AVG(pressure_abs_hpa), 1)"),
     ("wind_speed_kmh", "ROUND(AVG(wind_speed_kmh), 1)"),
     ("wind_gust_kmh", "ROUND(MAX(wind_gust_kmh), 1)"),
-    ("wind_dir_deg", "ROUND(AVG(wind_dir_deg), 0)"),
+    ("wind_dir_deg", "circ_avg_deg(wind_dir_deg)"),
     ("max_daily_gust_kmh", "ROUND(MAX(max_daily_gust_kmh), 1)"),
     ("rain_rate_mm_hr", "ROUND(MAX(rain_rate_mm_hr), 1)"),
     ("daily_rain_mm", "ROUND(MAX(daily_rain_mm), 1)"),
@@ -2346,6 +2346,8 @@ _WEATHER_DOWNSAMPLE_COLUMNS = [
     ("vpd", "ROUND(AVG(vpd), 2)"),
     ("lightning_count", "MAX(lightning_count)"),
     ("lightning_distance_km", "MIN(lightning_distance_km)"),
+    ("lightning_last_time", "MAX(lightning_last_time)"),
+    ("soil_moisture_json", "json_avg(soil_moisture_json)"),
 ]
 
 _ENERGY_DOWNSAMPLE_COLUMNS = [
@@ -2353,6 +2355,16 @@ _ENERGY_DOWNSAMPLE_COLUMNS = [
     ("p_utenze", "ROUND(AVG(p_utenze), 1)"),
     ("p_batteria", "ROUND(AVG(p_batteria), 1)"),
     ("p_rete", "ROUND(AVG(p_rete), 1)"),
+    ("p_rete_in", "ROUND(AVG(p_rete_in), 1)"),
+    ("p_rete_out", "ROUND(AVG(p_rete_out), 1)"),
+    ("vb", "ROUND(AVG(vb), 2)"),
+    ("ib", "ROUND(AVG(ib), 2)"),
+    ("string1_v", "ROUND(AVG(string1_v), 1)"),
+    ("string1_i", "ROUND(AVG(string1_i), 2)"),
+    ("string2_v", "ROUND(AVG(string2_v), 1)"),
+    ("string2_i", "ROUND(AVG(string2_i), 2)"),
+    ("grid_v", "ROUND(AVG(grid_v), 1)"),
+    ("grid_hz", "ROUND(AVG(grid_hz), 2)"),
     ("soc", "ROUND(AVG(soc), 1)"),
     ("temp_battery", "ROUND(AVG(temp_battery), 1)"),
     ("e_pannelli_wh", "MAX(e_pannelli_wh)"),
@@ -2362,6 +2374,100 @@ _ENERGY_DOWNSAMPLE_COLUMNS = [
 ]
 
 
+class _CircularMeanDeg:
+    """Media di direzioni in gradi: 350° e 10° danno 0° (nord), non 180°."""
+    def __init__(self):
+        self.s = self.c = 0.0
+        self.n = 0
+
+    def step(self, value):
+        if value is None:
+            return
+        try:
+            rad = math.radians(float(value))
+        except (TypeError, ValueError):
+            return
+        self.s += math.sin(rad)
+        self.c += math.cos(rad)
+        self.n += 1
+
+    def finalize(self):
+        if not self.n or (abs(self.s) < 1e-9 and abs(self.c) < 1e-9):
+            return None
+        return float(round(math.degrees(math.atan2(self.s, self.c)) % 360.0) % 360)
+
+
+class _JsonNumericAvg:
+    """Media, chiave per chiave, di oggetti JSON numerici (es. umidità del suolo per canale)."""
+    def __init__(self):
+        self.sums: Dict[str, float] = {}
+        self.counts: Dict[str, int] = {}
+
+    def step(self, value):
+        if not value:
+            return
+        try:
+            obj = json.loads(value)
+        except (TypeError, ValueError):
+            return
+        if not isinstance(obj, dict):
+            return
+        for k, v in obj.items():
+            if isinstance(v, bool) or not isinstance(v, (int, float)):
+                continue
+            self.sums[k] = self.sums.get(k, 0.0) + float(v)
+            self.counts[k] = self.counts.get(k, 0) + 1
+
+    def finalize(self):
+        if not self.counts:
+            return None
+        return json.dumps({k: round(self.sums[k] / self.counts[k], 1) for k in sorted(self.counts)})
+
+
+def backup_database(dest_dir: str, keep: int = 7) -> Dict[str, Any]:
+    """
+    Copia coerente del database (API di backup di SQLite, sicura anche mentre arrivano letture)
+    in dest_dir, un file per giorno; conserva solo gli ultimi 'keep'.
+    """
+    os.makedirs(dest_dir, exist_ok=True)
+    name = f"weather_history_{datetime.now(timezone.utc).strftime('%Y-%m-%d')}.db"
+    final_path = os.path.join(dest_dir, name)
+    tmp_path = final_path + ".tmp"
+    copy_database_to(tmp_path)
+    os.replace(tmp_path, final_path)
+    removed = []
+    if keep > 0:
+        old = sorted(f for f in os.listdir(dest_dir) if f.startswith("weather_history_") and f.endswith(".db"))
+        for f in old[:-keep]:
+            try:
+                os.remove(os.path.join(dest_dir, f))
+                removed.append(f)
+            except OSError as e:
+                logger.warning(f"[DB-BACKUP] Impossibile eliminare il vecchio backup {f}: {e}")
+    return {"path": final_path, "size_bytes": os.path.getsize(final_path), "removed": removed}
+
+
+def copy_database_to(path: str) -> None:
+    """Scrive in 'path' una copia coerente del database e ne verifica l'integrità."""
+    if os.path.exists(path):
+        os.remove(path)
+    src = sqlite3.connect(DB_PATH, timeout=30.0)
+    dst = sqlite3.connect(path)
+    try:
+        src.backup(dst, pages=2000, sleep=0.01)
+        check = dst.execute("PRAGMA quick_check").fetchone()
+        if not check or check[0] != "ok":
+            raise RuntimeError(f"copia del database non integra: {check}")
+    except Exception:
+        dst.close()
+        src.close()
+        if os.path.exists(path):
+            os.remove(path)
+        raise
+    dst.close()
+    src.close()
+
+
 def _downsample_table_hourly(conn: sqlite3.Connection, table: str, columns: List[Tuple[str, str]], cutoff_day: str) -> Tuple[int, int]:
     """
     Condensa a 1 riga/ora tutte le letture della tabella nei giorni (UTC) precedenti a cutoff_day.
@@ -2369,6 +2475,8 @@ def _downsample_table_hourly(conn: sqlite3.Connection, table: str, columns: List
     Il filtro per giorno usa il prefisso 'YYYY-MM-DD', valido sia per timestamp ISO ('T') sia con spazio.
     Restituisce (ore_compattate, righe_eliminate).
     """
+    conn.create_aggregate("circ_avg_deg", 1, _CircularMeanDeg)
+    conn.create_aggregate("json_avg", 1, _JsonNumericAvg)
     hour_key = "strftime('%Y-%m-%dT%H:00:00+00:00', timestamp)"
     col_names = ", ".join(c for c, _ in columns)
     col_aggs = ", ".join(f"{agg} AS {c}" for c, agg in columns)
@@ -3459,6 +3567,45 @@ def claim_scheduled_task(task_id: str) -> bool:
         )
         conn.commit()
         return cursor.rowcount == 1
+    finally:
+        conn.close()
+
+
+def retry_scheduled_task(task_id: str, delay_sec: int, max_attempts: int, error: Optional[str] = None) -> bool:
+    """
+    Rimette in coda un task fallito, da riprovare tra delay_sec secondi. Restituisce False quando
+    i tentativi sono esauriti (il chiamante lo segna allora come fallito).
+    """
+    conn = get_connection()
+    try:
+        row = conn.execute("SELECT result_json FROM scheduled_device_tasks WHERE task_id = ?", (task_id,)).fetchone()
+        if not row:
+            return False
+        try:
+            attempts = int((json.loads(row["result_json"] or "{}") or {}).get("attempts", 0))
+        except (TypeError, ValueError):
+            attempts = 0
+        attempts += 1
+        if attempts >= max_attempts:
+            return False
+        retry_at = (datetime.now(timezone.utc) + timedelta(seconds=delay_sec)).isoformat()
+        conn.execute(
+            "UPDATE scheduled_device_tasks SET status = 'pending', execute_at = ?, result_json = ? WHERE task_id = ?",
+            (retry_at, json.dumps({"attempts": attempts, "last_error": error}, ensure_ascii=False), task_id)
+        )
+        conn.commit()
+        return True
+    finally:
+        conn.close()
+
+
+def requeue_interrupted_scheduled_tasks() -> int:
+    """All'avvio: i task rimasti 'running' per un riavvio a metà tornano in coda."""
+    conn = get_connection()
+    try:
+        cursor = conn.execute("UPDATE scheduled_device_tasks SET status = 'pending' WHERE status = 'running'")
+        conn.commit()
+        return cursor.rowcount
     finally:
         conn.close()
 

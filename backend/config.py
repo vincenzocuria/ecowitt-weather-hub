@@ -22,6 +22,13 @@ class Settings:
     
     # Watchdog Stazione Offline (minuti di assenza dati prima dell'allerta)
     STATION_OFFLINE_TIMEOUT_MIN: int = int(os.getenv("STATION_OFFLINE_TIMEOUT_MIN", "10"))
+    # Backup notturno del database: cartella (vuota = DATA_DIR/backups) e numero di copie da tenere
+    DB_BACKUP_DIR: str = os.getenv("DB_BACKUP_DIR", "")
+    DB_BACKUP_KEEP: int = int(os.getenv("DB_BACKUP_KEEP", "7"))
+    # Timer dispositivi: tentativi, attesa tra i tentativi, ritardo massimo oltre il quale non si esegue più
+    SCHEDULE_MAX_ATTEMPTS: int = int(os.getenv("SCHEDULE_MAX_ATTEMPTS", "3"))
+    SCHEDULE_RETRY_DELAY_SEC: int = int(os.getenv("SCHEDULE_RETRY_DELAY_SEC", "60"))
+    SCHEDULE_MAX_LATE_MIN: int = int(os.getenv("SCHEDULE_MAX_LATE_MIN", "30"))
     
     # Soglie Allarmi Standard
     SOIL_MOISTURE_LOW_THRESHOLD: float = float(os.getenv("SOIL_MOISTURE_LOW_THRESHOLD", "25.0"))

@@ -1,3 +1,4 @@
+import json
 import os
 import sys
 import unittest
@@ -1168,6 +1169,102 @@ class TestEcowittHub(unittest.TestCase):
         self.assertEqual(run(day1 + timedelta(hours=9), orange, pending), 0, "Stesso bollettino dopo mezzanotte")
         red = dict(orange, level="ROSSA", severity=3)
         self.assertEqual(run(day1 + timedelta(hours=10), red, pending), 1, "Se peggiora si avvisa di nuovo")
+
+    def test_downsampling_keeps_soil_moisture_and_averages_wind_direction_as_an_angle(self):
+        import sqlite3
+        from backend import database as db
+
+        conn = sqlite3.connect(":memory:")
+        conn.row_factory = sqlite3.Row
+        cols = [c for c, _ in db._WEATHER_DOWNSAMPLE_COLUMNS]
+        conn.execute(f"CREATE TABLE weather_records (id INTEGER PRIMARY KEY AUTOINCREMENT, timestamp TEXT, {', '.join(cols)})")
+        for minute, wind_dir, soil in ((5, 350.0, '{"ch1": 40.0}'), (25, 10.0, '{"ch1": 44.0, "ch2": 30.0}'), (45, 0.0, None)):
+            conn.execute("INSERT INTO weather_records (timestamp, wind_dir_deg, soil_moisture_json, temp_c) VALUES (?, ?, ?, 10.0)",
+                         (f"2026-01-05T08:{minute:02d}:00+00:00", wind_dir, soil))
+        hours, purged = db._downsample_table_hourly(conn, "weather_records", db._WEATHER_DOWNSAMPLE_COLUMNS, "2026-02-01")
+        self.assertEqual((hours, purged), (1, 2))
+        row = conn.execute("SELECT wind_dir_deg, soil_moisture_json FROM weather_records").fetchone()
+        self.assertEqual(row["wind_dir_deg"], 0.0, "350° e 10° sono nord, non sud")
+        self.assertEqual(json.loads(row["soil_moisture_json"]), {"ch1": 42.0, "ch2": 30.0})
+
+    def test_database_backup_is_a_valid_copy_and_old_ones_are_pruned(self):
+        import sqlite3
+        import tempfile
+        from backend import database as db
+
+        with tempfile.TemporaryDirectory() as tmp:
+            src_path = os.path.join(tmp, "live.db")
+            src = sqlite3.connect(src_path)
+            src.execute("CREATE TABLE weather_records (timestamp TEXT, temp_c REAL)")
+            src.execute("INSERT INTO weather_records VALUES ('2026-12-10T10:00:00+00:00', 12.5)")
+            src.commit()
+            src.close()
+            dest = os.path.join(tmp, "backups")
+            os.makedirs(dest)
+            for day in ("2026-01-01", "2026-01-02", "2026-01-03"):
+                open(os.path.join(dest, f"weather_history_{day}.db"), "w").close()
+            with patch.object(db, "DB_PATH", src_path):
+                res = db.backup_database(dest, keep=2)
+            copy = sqlite3.connect(res["path"])
+            self.assertEqual(copy.execute("SELECT temp_c FROM weather_records").fetchone()[0], 12.5)
+            copy.close()
+            self.assertEqual(len(os.listdir(dest)), 2)
+            self.assertIn("weather_history_2026-01-03.db", os.listdir(dest))
+
+    def test_station_reading_with_future_date_or_impossible_values_is_sanitized(self):
+        from backend.ecowitt_parser import parse_ecowitt_payload, drop_implausible_values
+
+        parsed = parse_ecowitt_payload({"PASSKEY": "MOCK", "dateutc": "2031-01-01 00:00:00", "tempf": "9999", "humidity": "55"})
+        ts = datetime.fromisoformat(parsed["timestamp"])
+        self.assertLess(abs((ts - datetime.now(timezone.utc)).total_seconds()), 60, "Una data futura diventa 'adesso'")
+        dropped = drop_implausible_values(parsed)
+        self.assertIsNone(parsed["temp_c"])
+        self.assertEqual(parsed["humidity"], 55.0)
+        self.assertTrue(any(d.startswith("temp_c=") for d in dropped))
+
+    def test_manual_routine_run_does_not_consume_the_scheduled_run(self):
+        from backend import routines as R
+
+        calls = []
+
+        class FakeConn:
+            def execute(self, sql, params=()):
+                calls.append((sql, params))
+            def commit(self): pass
+            def close(self): pass
+
+        with patch.object(R, "get_connection", return_value=FakeConn()):
+            R._mark_run("r1", None, {"ok": True})
+        sql, params = calls[0]
+        self.assertIn("COALESCE(?, last_run_date)", sql)
+        self.assertIsNone(params[1], "A mano: la data dell'ultima esecuzione programmata resta com'è")
+
+    def test_device_timer_retries_then_gives_up_and_skips_when_too_late(self):
+        import sqlite3
+        from backend import database as db
+        from backend.device_scheduler import minutes_late
+
+        conn = sqlite3.connect(":memory:", check_same_thread=False)
+        conn.row_factory = sqlite3.Row
+        conn.execute("CREATE TABLE scheduled_device_tasks (task_id TEXT, execute_at TEXT, status TEXT, result_json TEXT)")
+        conn.execute("INSERT INTO scheduled_device_tasks VALUES ('t1', '2026-12-10T10:00:00+00:00', 'running', NULL)")
+
+        class Keep:
+            def __getattr__(self, name): return getattr(conn, name)
+            def close(self): pass
+
+        with patch.object(db, "get_connection", return_value=Keep()):
+            self.assertTrue(db.retry_scheduled_task("t1", 60, 3, "timeout"))
+            row = conn.execute("SELECT status, result_json FROM scheduled_device_tasks").fetchone()
+            self.assertEqual((row["status"], json.loads(row["result_json"])["attempts"]), ("pending", 1))
+            self.assertTrue(db.retry_scheduled_task("t1", 60, 3, "timeout"))
+            self.assertFalse(db.retry_scheduled_task("t1", 60, 3, "timeout"), "Al terzo errore non si riprova più")
+            conn.execute("UPDATE scheduled_device_tasks SET status = 'running'")
+            self.assertEqual(db.requeue_interrupted_scheduled_tasks(), 1)
+
+        now = datetime(2026, 12, 10, 12, 0, tzinfo=timezone.utc)
+        self.assertEqual(minutes_late("2026-12-10T10:00:00+00:00", now), 120.0)
+        self.assertIsNone(minutes_late("non una data", now))
 
     def test_network_devices_parse_and_catalog_entry(self):
         from backend import network_devices as nd

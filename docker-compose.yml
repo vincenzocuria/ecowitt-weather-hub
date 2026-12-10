@@ -11,6 +11,7 @@ services:
       - TZ=${TZ:-Europe/Rome}
       - TIMEZONE=${TIMEZONE:-Europe/Rome}
       - DATA_DIR=/data
+      - DB_BACKUP_DIR=/backups
       - SOIL_MOISTURE_LOW_THRESHOLD=${SOIL_MOISTURE_LOW_THRESHOLD:-25.0}
       - LIGHTNING_MAX_DISTANCE_KM=${LIGHTNING_MAX_DISTANCE_KM:-30.0}
       - TEMP_FREEZE_THRESHOLD_C=${TEMP_FREEZE_THRESHOLD_C:-1.0}
@@ -26,10 +27,12 @@ services:
       - ./backend:/app/backend:ro
       - ./.env:/app/.env:ro
       - ecowitt-data:/data
+      # Backup notturni del database: fuori dal volume Docker, in una cartella leggibile del NAS
+      - ./backups/db:/backups
+      # Dipendenze Python installate una volta sola (vedi backend/bootstrap.py)
+      - ecowitt-venv:/venv
     working_dir: /app
-    command: >
-      sh -c "pip install --no-cache-dir -r /app/backend/requirements.txt &&
-             python -m uvicorn backend.main:app --host 0.0.0.0 --port 8080"
+    command: python /app/backend/bootstrap.py
 
 
   cloudflared:
@@ -54,5 +57,6 @@ services:
 
 volumes:
   ecowitt-data:
+  ecowitt-venv:
   homeassistant-config:
 

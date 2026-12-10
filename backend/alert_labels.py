@@ -43,6 +43,7 @@ ALERT_LABELS = {
     "lightning": ("Fulmini", "⚡"),
     "monthly_digest": ("Riepilogo del mese", "📊"),
     "offline": ("Stazione offline", "📡"),
+    "db_backup_failed": ("Backup del database non riuscito", "💾"),
     "online": ("Stazione online", "🟢"),
     "presence_away": ("Fuori casa", "🚶"),
     "presence_home": ("A casa", "🏠"),

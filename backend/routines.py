@@ -200,9 +200,10 @@ def delete_routine(rid: str) -> bool:
     return n > 0
 
 
-def _mark_run(rid: str, day: str, result: Dict[str, Any]) -> None:
+def _mark_run(rid: str, day: Optional[str], result: Dict[str, Any]) -> None:
+    """Registra l'esito. 'day' solo per le esecuzioni programmate: è ciò che impedisce il bis nello stesso giorno."""
     conn = get_connection()
-    conn.execute("UPDATE routines SET last_run_at = ?, last_run_date = ?, last_result_json = ? WHERE id = ?",
+    conn.execute("UPDATE routines SET last_run_at = ?, last_run_date = COALESCE(?, last_run_date), last_result_json = ? WHERE id = ?",
                  (datetime.now(timezone.utc).isoformat(), day, json.dumps(result, ensure_ascii=False), rid))
     conn.commit()
     conn.close()
@@ -348,7 +349,9 @@ class RoutineRunner:
                     steps.append({"ok": False, "text": describe_action(a), "error": str(e)})
             ok = all(s["ok"] for s in steps)
             result = {"ok": ok, "source": source, "steps": steps}
-            _mark_run(rid, datetime.now(settings.get_tz()).date().isoformat(), result)
+            # Una prova a mano non deve far saltare l'esecuzione programmata dello stesso giorno
+            day = datetime.now(settings.get_tz()).date().isoformat() if source == "schedule" else None
+            _mark_run(rid, day, result)
             if source == "schedule" or not ok:
                 lines = [("✓ " if s["ok"] else "✗ ") + s["text"] for s in steps]
                 self.notifier.send_alert(

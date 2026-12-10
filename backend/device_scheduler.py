@@ -21,6 +21,8 @@ from backend.database import (
     get_device_active_schedules,
     cancel_scheduled_task,
     mark_scheduled_task_completed,
+    retry_scheduled_task,
+    requeue_interrupted_scheduled_tasks,
     to_local_datetime_str
 )
 from backend.thinq_service import thinq_service
@@ -43,6 +45,21 @@ def normalize_schedule_time(value: str) -> str:
     if dt.tzinfo is None:
         dt = dt.replace(tzinfo=settings.get_tz())
     return dt.astimezone(timezone.utc).isoformat()
+
+
+def minutes_late(execute_at: Optional[str], now: Optional[datetime] = None) -> Optional[float]:
+    """Minuti trascorsi dall'orario previsto (None se l'orario non è leggibile)."""
+    try:
+        at = datetime.fromisoformat(str(execute_at))
+    except (TypeError, ValueError):
+        return None
+    if at.tzinfo is None:
+        at = at.replace(tzinfo=timezone.utc)
+    return ((now or datetime.now(timezone.utc)) - at).total_seconds() / 60.0
+
+
+def format_late(minutes: float) -> str:
+    return f"{minutes / 60:.1f} ore".replace(".", ",") if minutes >= 90 else f"{minutes:.0f} minuti"
 
 
 class DeviceScheduler:
@@ -122,6 +139,22 @@ class DeviceScheduler:
             action = task["action"]
             payload = task.get("payload") or {}
 
+            # Dopo un fermo lungo un comando vecchio di ore farebbe più danni che altro: non si esegue
+            late_min = minutes_late(task.get("execute_at"))
+            if late_min is not None and late_min > settings.SCHEDULE_MAX_LATE_MIN:
+                logger.warning(f"⏱️ [SCHEDULER] Task {task_id} scaduto da {late_min:.0f} min: non eseguito")
+                mark_scheduled_task_completed(task_id, "failed", {"error": "scaduto", "late_min": round(late_min)})
+                executed_count += 1
+                notifier.send_alert(
+                    alert_type="device_scheduled_action_failed",
+                    title="⚠️ Timer Programmato Non Eseguito",
+                    message=f"Il timer su '{device_name}' non è stato eseguito: l'orario era passato da {format_late(late_min)} (hub spento o in riavvio).",
+                    priority="high",
+                    extra_data={"task_id": task_id, "device_id": device_id, "error": "scaduto"},
+                    force=True
+                )
+                continue
+
             logger.info(f"🚀 [SCHEDULER] Esecuzione programmata {task_id} -> {device_name} ({action})")
             
             target_state = True if action in ("turn_on", "on", "start") else False
@@ -143,9 +176,9 @@ class DeviceScheduler:
                     if "mode" in payload:
                         ctrl_payload["mode"] = payload["mode"]
                     result = await thinq_service.control_device(clean_dev_id, ctrl_payload)
-                    is_success = bool(result.get("success"))
+                    is_success = bool(result.get("success")) or result.get("status") == "success"
                     if not is_success:
-                        error_msg = result.get("error") or "Comando LG ThinQ non riuscito"
+                        error_msg = result.get("error") or result.get("message") or "Comando LG ThinQ non riuscito"
 
                 else:
                     # Tutti gli altri ecosistemi (homeassistant, tuya, smartthings) passano direttamente da Home Assistant locale
@@ -172,6 +205,12 @@ class DeviceScheduler:
                 logger.error(f"❌ [SCHEDULER] Errore esecuzione task {task_id}: {e}", exc_info=True)
                 error_msg = str(e)
                 result = {"error": str(e)}
+
+            # Un errore momentaneo (rete, Home Assistant in riavvio) si riprova prima di arrendersi
+            if not is_success and retry_scheduled_task(task_id, settings.SCHEDULE_RETRY_DELAY_SEC,
+                                                       settings.SCHEDULE_MAX_ATTEMPTS, error_msg):
+                logger.warning(f"⏱️ [SCHEDULER] Task {task_id} fallito ({error_msg}): nuovo tentativo tra {settings.SCHEDULE_RETRY_DELAY_SEC}s")
+                continue
 
             # Aggiorna stato nel DB
             final_status = "executed" if is_success else "failed"
@@ -217,6 +256,12 @@ class DeviceScheduler:
         """Loop in background per la verifica continua dei timer programmabili."""
         self._running = True
         logger.info("⏱️ [SCHEDULER] Avvio worker loop timer & programmazione dispositivi...")
+        try:
+            requeued = requeue_interrupted_scheduled_tasks()
+            if requeued:
+                logger.warning(f"⏱️ [SCHEDULER] {requeued} timer interrotti da un riavvio rimessi in coda")
+        except Exception as e:
+            logger.error(f"⏱️ [SCHEDULER] Recupero timer interrotti fallito: {e}")
         
         while self._running:
             try:

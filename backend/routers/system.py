@@ -1,11 +1,13 @@
 import os
 import logging
+import tempfile
+from starlette.background import BackgroundTask
 from fastapi import APIRouter, BackgroundTasks, Query
 from fastapi.responses import JSONResponse, FileResponse
 
 from backend.database import (
     get_database_stats, perform_database_maintenance, get_all_records,
-    get_connection, DB_PATH
+    get_connection, DB_PATH, copy_database_to
 )
 from backend.history_importer import history_importer
 
@@ -25,17 +27,18 @@ def api_system_backup():
     """Scarica il file completo del database SQLite come backup sicuro."""
     if not os.path.exists(DB_PATH):
         return JSONResponse({"error": "Database non trovato"}, status_code=404)
-    # Esegue un checkpoint prima del download per sincronizzare il file WAL nel DB principale
+    # Copia coerente su file temporaneo: il file vivo può cambiare mentre viene scaricato
+    tmp_path = os.path.join(tempfile.gettempdir(), f"weather_history_download_{os.getpid()}.db")
     try:
-        c = get_connection()
-        c.execute("PRAGMA wal_checkpoint(TRUNCATE);")
-        c.close()
-    except Exception:
-        pass
+        copy_database_to(tmp_path)
+    except Exception as e:
+        logger.error(f"[DB-BACKUP] Copia per il download fallita: {e}")
+        return JSONResponse({"error": "Backup non riuscito"}, status_code=500)
     return FileResponse(
-        path=DB_PATH,
+        path=tmp_path,
         filename="weather_history_backup.db",
-        media_type="application/octet-stream"
+        media_type="application/octet-stream",
+        background=BackgroundTask(lambda: os.path.exists(tmp_path) and os.remove(tmp_path)),
     )
 
 @router.post("/api/system/maintenance")

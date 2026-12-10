@@ -1153,7 +1153,22 @@ class AlertEngine:
                 self.last_maintenance_date = today_str
                 self._save_state()
                 try:
-                    from backend.database import perform_database_maintenance
+                    from backend.database import perform_database_maintenance, backup_database
+                    backup_dir = settings.DB_BACKUP_DIR or os.path.join(settings.DATA_DIR, "backups")
+                    try:
+                        bk = backup_database(backup_dir, keep=settings.DB_BACKUP_KEEP)
+                        logger.info(f"[DB-BACKUP] Backup notturno salvato: {bk['path']} ({bk['size_bytes'] // 1048576} MB)")
+                    except Exception as e:
+                        # La compattazione cancella righe: senza una copia fresca non si fa
+                        logger.error(f"[DB-BACKUP] Backup notturno fallito, compattazione rimandata: {e}")
+                        notifier.send_alert(
+                            alert_type="db_backup_failed",
+                            title="💾 Backup del database non riuscito",
+                            message=f"Il backup notturno dello storico meteo non è stato salvato: {e}",
+                            priority="high",
+                            force=True,
+                        )
+                        return
                     res = perform_database_maintenance(retention_days=60)
                     logger.info(f"[DB-MAINTENANCE] Manutenzione notturna eseguita: {res}")
                 except Exception as e:

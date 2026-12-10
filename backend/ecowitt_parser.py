@@ -1,5 +1,5 @@
 from typing import Dict, Any, Optional
-from datetime import datetime, timezone
+from datetime import datetime, timezone, timedelta
 
 from backend.helpers import (
     safe_float,
@@ -10,6 +10,41 @@ from backend.helpers import (
     inhg_to_hpa,
 )
 
+MAX_FUTURE_SKEW_MIN = 5
+
+# Limiti fisici per le grandezze principali: un valore fuori intervallo è un errore del sensore
+# o un invio falso, e viene scartato invece di finire in record, medie e allarmi.
+PLAUSIBLE_RANGES = {
+    "temp_c": (-40.0, 60.0),
+    "temp_in_c": (-20.0, 60.0),
+    "dew_point_c": (-60.0, 45.0),
+    "humidity": (0.0, 100.0),
+    "humidity_in": (0.0, 100.0),
+    "pressure_rel_hpa": (850.0, 1090.0),
+    "pressure_abs_hpa": (600.0, 1090.0),
+    "wind_speed_kmh": (0.0, 250.0),
+    "wind_gust_kmh": (0.0, 300.0),
+    "wind_dir_deg": (0.0, 360.0),
+    "rain_rate_mm_hr": (0.0, 500.0),
+    "daily_rain_mm": (0.0, 1000.0),
+    "solar_radiation": (0.0, 1800.0),
+    "uv_index": (0.0, 20.0),
+}
+
+
+def drop_implausible_values(parsed: Dict[str, Any]) -> list:
+    """Azzera (None) i valori fuori dai limiti fisici. Restituisce l'elenco dei campi scartati."""
+    dropped = []
+    for key, (lo, hi) in PLAUSIBLE_RANGES.items():
+        value = parsed.get(key)
+        if isinstance(value, bool) or not isinstance(value, (int, float)):
+            continue
+        if value != value or value < lo or value > hi:
+            dropped.append(f"{key}={value}")
+            parsed[key] = None
+    return dropped
+
+
 def parse_ecowitt_payload(raw_data: Dict[str, Any]) -> Dict[str, Any]:
     """
     Parses Ecowitt raw data format, converts imperial units to standard metric (SI/EU),
@@ -19,7 +54,12 @@ def parse_ecowitt_payload(raw_data: Dict[str, Any]) -> Dict[str, Any]:
     dateutc_str = raw_data.get("dateutc")
     if dateutc_str:
         try:
-            timestamp = datetime.strptime(dateutc_str, "%Y-%m-%d %H:%M:%S").replace(tzinfo=timezone.utc).isoformat()
+            ts_dt = datetime.strptime(dateutc_str, "%Y-%m-%d %H:%M:%S").replace(tzinfo=timezone.utc)
+            now_dt = datetime.now(timezone.utc)
+            # Un orologio avanti (o un invio falso) con data futura resterebbe "l'ultima lettura" per sempre
+            if ts_dt > now_dt + timedelta(minutes=MAX_FUTURE_SKEW_MIN):
+                ts_dt = now_dt
+            timestamp = ts_dt.isoformat()
         except Exception:
             timestamp = datetime.now(timezone.utc).isoformat()
     else:
