@@ -3628,6 +3628,18 @@ function dayChartSvg(hours) {
     return out;
 }
 
+// Fenomeni particolari previsti per quel giorno (gelo, caldo, vento, temporali...)
+function dayHazardsHtml(day) {
+    const list = day.hazards || [];
+    if (!list.length) return '';
+    return '<div class="day-hazards">' + list.map(h => `
+        <div class="day-hazard hz-${dayEsc(h.level_class)}">
+            <span class="day-hazard-icon">${dayEsc(h.icon)}</span>
+            <span class="day-hazard-text"><strong>${dayEsc(h.title)}</strong><small>${dayEsc(h.detail)}</small></span>
+            <span class="day-hazard-level">${dayEsc(h.level_label)}</span>
+        </div>`).join('') + '</div>';
+}
+
 // Quanto è sicura la previsione (scenari ICON ed ECMWF) e media del periodo per quel giorno
 function dayReliabilityHtml(day) {
     const e = day.ensemble, n = day.normal;
@@ -3676,6 +3688,7 @@ function renderDayForecast(d) {
             <div class="day-head-temps"><strong>${dayNum(day.temp_max)}°</strong><span>${dayNum(day.temp_min)}°</span></div>
             <p class="day-summary">${dayEsc(d.summary)}</p>
         </div>
+        ${dayHazardsHtml(day)}
         ${dayReliabilityHtml(day)}
         <div class="day-chart-scroll">${dayChartSvg(d.hours)}</div>
         <div class="day-stats">

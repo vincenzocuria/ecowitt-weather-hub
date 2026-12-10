@@ -36,6 +36,8 @@ class AlertEngine:
         self.is_raining = False
         self.last_rain_time = 0.0
         self.last_rain_forecast_alert = 0.0
+        # Fenomeni previsti già notificati: "data:tipo" -> livello
+        self.notified_forecast_hazards: Dict[str, int] = {}
         self.last_record_alert = 0.0
         
         # Anomaly cooldowns
@@ -130,6 +132,7 @@ class AlertEngine:
                 "is_raining": self.is_raining,
                 "last_rain_time": self.last_rain_time,
                 "last_rain_forecast_alert": self.last_rain_forecast_alert,
+                "notified_forecast_hazards": self.notified_forecast_hazards,
                 "last_record_alert": self.last_record_alert,
                 "last_storm_alert": self.last_storm_alert,
                 "last_storm_alert_press": self.last_storm_alert_press,
@@ -210,6 +213,7 @@ class AlertEngine:
                 self.is_raining = data.get("is_raining", self.is_raining)
                 self.last_rain_time = data.get("last_rain_time", self.last_rain_time)
                 self.last_rain_forecast_alert = data.get("last_rain_forecast_alert", self.last_rain_forecast_alert)
+                self.notified_forecast_hazards = data.get("notified_forecast_hazards", self.notified_forecast_hazards) or {}
                 self.last_record_alert = data.get("last_record_alert", self.last_record_alert)
                 self.last_storm_alert = data.get("last_storm_alert", self.last_storm_alert)
                 self.last_storm_alert_press = data.get("last_storm_alert_press", self.last_storm_alert_press)
@@ -943,6 +947,72 @@ class AlertEngine:
                     logger.debug(f"Errore parsing ora previsione: {ex}")
         except Exception as e:
             logger.error(f"Errore controllo previsioni pioggia: {e}")
+
+    def check_forecast_hazards(self):
+        """
+        Avvisa dei fenomeni particolari previsti per oggi e domani (gelo, caldo, vento forte,
+        pioggia abbondante, temporali, neve...). Una notifica per giorno, che raggruppa i
+        fenomeni nuovi o peggiorati; lo stesso fenomeno non viene ripetuto.
+        """
+        if not settings.FORECAST_HAZARD_ALERT_ENABLED:
+            return
+        now = time.time()
+        if now - getattr(self, "_last_forecast_hazard_check", 0.0) < 900:
+            return
+        self._last_forecast_hazard_check = now
+
+        try:
+            from backend.forecast_service import forecast_service
+            forecast = forecast_service.fetch_open_meteo()
+            if not forecast or forecast.get("is_stale"):
+                return
+            days = (forecast.get("daily") or [])[:2]
+            now_local = settings.now_local()
+            today_str = now_local.strftime("%Y-%m-%d")
+            changed = False
+
+            for idx, day in enumerate(days):
+                date_str = day.get("date")
+                # Domani si annuncia dal pomeriggio: prima la previsione cambia ancora troppo
+                if idx == 1 and now_local.hour < 15:
+                    continue
+                fresh = []
+                for hz in day.get("hazards") or []:
+                    if not hz.get("notify"):
+                        continue
+                    key = f"{date_str}:{hz['type']}"
+                    if hz["level"] > int(self.notified_forecast_hazards.get(key, 0)):
+                        fresh.append((key, hz))
+                if not fresh:
+                    continue
+
+                top = max(hz["level"] for _, hz in fresh)
+                when = "oggi" if idx == 0 else "domani"
+                first = fresh[0][1]
+                title = (f"{first['icon']} {first['title']} {when}" if len(fresh) == 1
+                         else f"⚠️ Meteo particolare {when}: {len(fresh)} avvisi")
+                lines = [f"{hz['icon']} {hz['title']} ({hz['level_label'].lower()}): {hz['detail']}" for _, hz in fresh]
+                notifier.send_alert(
+                    alert_type="forecast_hazard",
+                    title=title,
+                    message="\n".join(lines),
+                    priority={1: "normal", 2: "high", 3: "urgent"}[top],
+                    extra_data={"date": str(date_str), "level": str(top),
+                                "types": ",".join(hz["type"] for _, hz in fresh)},
+                )
+                for key, hz in fresh:
+                    self.notified_forecast_hazards[key] = hz["level"]
+                changed = True
+                logger.info(f"[FORECAST-HAZARD] Notifica per {date_str}: {[k for k, _ in fresh]}")
+
+            # Dimentica i giorni passati
+            stale = [k for k in self.notified_forecast_hazards if k[:10] < today_str]
+            for k in stale:
+                del self.notified_forecast_hazards[k]
+            if changed or stale:
+                self._save_state()
+        except Exception as e:
+            logger.error(f"Errore controllo fenomeni previsti: {e}")
 
     def check_civil_protection_alerts(self):
         """

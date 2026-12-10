@@ -529,6 +529,10 @@ class ForecastService:
             if 0.0 <= diff_hours <= 48.0:
                 hours_list.append(hour)
 
+        # Fenomeni particolari (gelo, caldo, vento, temporali...) giorno per giorno
+        from backend.forecast_hazards import attach_hazards, upcoming_hazards
+        attach_hazards(days_list, all_hours, now_dt)
+
         age_s = max(0.0, time.time() - self._last_success_time) if self._last_success_time else None
         fetched_at = (
             datetime.fromtimestamp(self._last_success_time, settings.get_tz()).strftime("%Y-%m-%d %H:%M:%S")
@@ -543,6 +547,8 @@ class ForecastService:
             # Temperature corrette con lo scarto modello-stazione degli ultimi 30 giorni
             "temp_calibrated": temp_calibrated,
             "daily": days_list,
+            # Fenomeni particolari di oggi e domani, dal più grave
+            "hazards": upcoming_hazards(days_list),
             # Nome storico: contiene le prossime 48 ore a partire dall'ora corrente.
             "hourly_next_36h": hours_list,
             # Tutte le ore dei 7 giorni: usate dal dettaglio per giorno (non inviate da /api/forecast)

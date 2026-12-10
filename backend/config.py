@@ -53,6 +53,27 @@ class Settings:
     RAIN_FORECAST_ALERT_ENABLED: bool = os.getenv("RAIN_FORECAST_ALERT_ENABLED", "true").lower() in ("true", "1", "yes")
     RAIN_FORECAST_PROB_THRESHOLD: int = int(os.getenv("RAIN_FORECAST_PROB_THRESHOLD", "60"))
     RAIN_FORECAST_COOLDOWN_MIN: int = int(os.getenv("RAIN_FORECAST_COOLDOWN_MIN", "180"))
+
+    # Fenomeni particolari nelle previsioni (gelo, caldo, vento, pioggia abbondante, temporali...).
+    # Tre soglie per fenomeno: attenzione, forte, estremo.
+    FORECAST_HAZARD_ALERT_ENABLED: bool = os.getenv("FORECAST_HAZARD_ALERT_ENABLED", "true").lower() in ("true", "1", "yes")
+    FORECAST_COLD_ATTENTION_C: float = float(os.getenv("FORECAST_COLD_ATTENTION_C", "3.0"))
+    FORECAST_COLD_STRONG_C: float = float(os.getenv("FORECAST_COLD_STRONG_C", "0.0"))
+    FORECAST_COLD_EXTREME_C: float = float(os.getenv("FORECAST_COLD_EXTREME_C", "-4.0"))
+    FORECAST_HEAT_ATTENTION_C: float = float(os.getenv("FORECAST_HEAT_ATTENTION_C", "34.0"))
+    FORECAST_HEAT_STRONG_C: float = float(os.getenv("FORECAST_HEAT_STRONG_C", "37.0"))
+    FORECAST_HEAT_EXTREME_C: float = float(os.getenv("FORECAST_HEAT_EXTREME_C", "40.0"))
+    FORECAST_GUST_ATTENTION_KMH: float = float(os.getenv("FORECAST_GUST_ATTENTION_KMH", "50.0"))
+    FORECAST_GUST_STRONG_KMH: float = float(os.getenv("FORECAST_GUST_STRONG_KMH", "70.0"))
+    FORECAST_GUST_EXTREME_KMH: float = float(os.getenv("FORECAST_GUST_EXTREME_KMH", "90.0"))
+    FORECAST_RAIN_DAY_ATTENTION_MM: float = float(os.getenv("FORECAST_RAIN_DAY_ATTENTION_MM", "30.0"))
+    FORECAST_RAIN_DAY_STRONG_MM: float = float(os.getenv("FORECAST_RAIN_DAY_STRONG_MM", "60.0"))
+    FORECAST_RAIN_DAY_EXTREME_MM: float = float(os.getenv("FORECAST_RAIN_DAY_EXTREME_MM", "100.0"))
+    FORECAST_RAIN_HOUR_ATTENTION_MM: float = float(os.getenv("FORECAST_RAIN_HOUR_ATTENTION_MM", "10.0"))
+    FORECAST_RAIN_HOUR_STRONG_MM: float = float(os.getenv("FORECAST_RAIN_HOUR_STRONG_MM", "20.0"))
+    FORECAST_RAIN_HOUR_EXTREME_MM: float = float(os.getenv("FORECAST_RAIN_HOUR_EXTREME_MM", "40.0"))
+    FORECAST_TEMP_ANOMALY_C: float = float(os.getenv("FORECAST_TEMP_ANOMALY_C", "7.0"))    # scarto dalla media del periodo
+    FORECAST_TEMP_SWING_C: float = float(os.getenv("FORECAST_TEMP_SWING_C", "8.0"))        # salto della massima da un giorno all'altro
     RECORD_BROKEN_COOLDOWN_MIN: int = int(os.getenv("RECORD_BROKEN_COOLDOWN_MIN", "720")) # 12h per evitare spam
     ANOMALY_ALERT_COOLDOWN_MIN: int = int(os.getenv("ANOMALY_ALERT_COOLDOWN_MIN", "60"))
     STORM_ALERT_COOLDOWN_MIN: int = int(os.getenv("STORM_ALERT_COOLDOWN_MIN", "240"))  # Cooldown burrasca: 4h per evitare spam durante depressioni stazionarie

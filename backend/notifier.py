@@ -339,6 +339,7 @@ class NotificationService:
             "rain": "cloud_with_rain",
             "rain_start": "cloud_with_rain,droplet",
             "rain_forecast": "umbrella,cloud_with_rain",
+            "forecast_hazard": "warning,calendar",
             "storm": "cyclone,thunder_cloud_and_rain",
             "anomaly": "warning,exclamation",
             "wind_spike": "wind_blowing_face,warning",

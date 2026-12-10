@@ -29,6 +29,10 @@ def build_alert_catalog() -> List[Dict[str, Any]]:
             ("rain_heavy", "🌧️", "Pioggia intensa", f"Intensità di pioggia ≥ {_fmt(s.RAIN_RATE_ALERT_MM_HR)} mm/h", "normal"),
             ("rain_start", "🌦️", "Ha iniziato a piovere", "La stazione misura le prime gocce", "high"),
             ("rain_forecast", "☔", "Pioggia in arrivo", f"Nelle prossime 2 ore: probabilità ≥ {s.RAIN_FORECAST_PROB_THRESHOLD}% (almeno 0,2 mm) oppure ≥ 0,5 mm con probabilità ≥ 40%", "normal"),
+            ("forecast_hazard", "⚠️", "Meteo particolare previsto",
+             f"Per oggi (e dalle 15 per domani): minima ≤ {_fmt(s.FORECAST_COLD_ATTENTION_C)} °C, massima ≥ {_fmt(s.FORECAST_HEAT_ATTENTION_C)} °C, "
+             f"raffiche ≥ {_fmt(s.FORECAST_GUST_ATTENTION_KMH)} km/h, pioggia ≥ {_fmt(s.FORECAST_RAIN_DAY_ATTENTION_MM)} mm al giorno "
+             f"o ≥ {_fmt(s.FORECAST_RAIN_HOUR_ATTENTION_MM)} mm in un'ora, temporali, neve, temperature lontane dalla media", "normal"),
             ("wind_spike", "💨", "Raffica anomala", f"Raffica ≥ {_fmt(s.GUST_SPIKE_THRESHOLD_KMH)} km/h", "high"),
             ("freeze", "❄️", "Gelo", f"Temperatura ≤ {_fmt(s.TEMP_FREEZE_THRESHOLD_C)} °C", "high"),
             ("heatwave", "🔥", "Caldo estremo", f"Temperatura ≥ {_fmt(s.TEMP_HEAT_THRESHOLD_C)} °C", "normal"),

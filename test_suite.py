@@ -957,6 +957,105 @@ class TestEcowittHub(unittest.TestCase):
         self.assertTrue(dry_syn["optimal"])
 
 
+    @staticmethod
+    def _hz_hours(date, temps=None, gusts=None, rain=None, codes=None, start=0):
+        hours = []
+        for i in range(start, 24):
+            hours.append({
+                "iso_time": f"{date}T{i:02d}:00", "hour_label": f"{i:02d}:00",
+                "temp_c": (temps or {}).get(i, 15.0), "apparent_temp_c": (temps or {}).get(i, 15.0),
+                "wind_gust_kmh": (gusts or {}).get(i, 10.0), "wind_dir_name": "Maestrale",
+                "rain_mm": (rain or {}).get(i, 0.0), "weather_code": (codes or {}).get(i, 1),
+            })
+        return hours
+
+    def test_forecast_hazards_detects_cold_wind_rain_and_storms(self):
+        from backend.forecast_hazards import detect_day_hazards
+
+        day = {"date": "2026-01-10", "temp_min": -1.0, "temp_max": 8.0, "rain_sum_mm": 65.0, "uv_max": 2.0}
+        hours = self._hz_hours("2026-01-10", temps={5: -1.0}, gusts={14: 55.0, 15: 78.0, 16: 60.0},
+                               rain={15: 12.0, 16: 4.0}, codes={15: 96})
+        found = {h["type"]: h for h in detect_day_hazards(day, hours)}
+
+        self.assertEqual(found["cold"]["level"], 2)
+        self.assertEqual(found["cold"]["title"], "Gelo")
+        self.assertEqual(found["wind"]["level"], 2)
+        self.assertIn("78 km/h tra le 14 e le 16", found["wind"]["detail"])
+        self.assertEqual(found["rain"]["level"], 2)
+        self.assertEqual(found["thunder"]["title"], "Temporali con grandine")
+        self.assertNotIn("heat", found)
+        self.assertNotIn("uv", found)
+
+    def test_forecast_hazards_quiet_day_has_none_and_heat_levels(self):
+        from backend.forecast_hazards import detect_day_hazards
+
+        calm = {"date": "2026-05-10", "temp_min": 14.0, "temp_max": 23.0, "rain_sum_mm": 1.0, "uv_max": 6.0,
+                "normal": {"tmax": 22.0, "tmin": 13.0}}
+        self.assertEqual(detect_day_hazards(calm, self._hz_hours("2026-05-10")), [])
+
+        hot = {"date": "2026-07-20", "temp_min": 26.0, "temp_max": 41.0, "rain_sum_mm": 0.0, "uv_max": 9.0}
+        found = {h["type"]: h for h in detect_day_hazards(hot, self._hz_hours("2026-07-20", temps={14: 41.0}))}
+        self.assertEqual(found["heat"]["level"], 3)
+        self.assertEqual(found["heat_night"]["level"], 1)
+        self.assertFalse(found["uv"]["notify"], "UV da solo a livello attenzione non deve notificare")
+
+        prev = {"temp_max": 20.0}
+        cool = {"date": "2026-03-02", "temp_min": 6.0, "temp_max": 11.0, "rain_sum_mm": 0.0, "uv_max": 3.0,
+                "normal": {"tmax": 17.0, "tmin": 9.0}}
+        found = {h["type"]: h for h in detect_day_hazards(cool, self._hz_hours("2026-03-02"), prev)}
+        self.assertEqual(found["swing"]["title"], "Crollo delle temperature")
+        self.assertNotIn("cold", found, "6 °C sotto la media non basta: la soglia è 7")
+
+    def test_forecast_hazards_today_only_counts_remaining_hours(self):
+        from datetime import datetime as _dt
+        from backend.forecast_hazards import attach_hazards, upcoming_hazards
+
+        days = [
+            {"date": "2026-07-20", "day_name": "Oggi", "temp_min": 22.0, "temp_max": 39.0, "rain_sum_mm": 45.0, "uv_max": 10.0},
+            {"date": "2026-07-21", "day_name": "Domani", "temp_min": 21.0, "temp_max": 30.0, "rain_sum_mm": 0.0, "uv_max": 5.0},
+        ]
+        hours = (self._hz_hours("2026-07-20", temps={14: 39.0, 21: 27.0}, rain={8: 30.0, 9: 15.0})
+                 + self._hz_hours("2026-07-21", gusts={3: 95.0}))
+        attach_hazards(days, hours, _dt(2026, 7, 20, 20, 30))
+
+        self.assertEqual(days[0]["hazards"], [], "Alle 20:30 il caldo e la pioggia della giornata sono già passati")
+        self.assertEqual([h["type"] for h in days[1]["hazards"]], ["wind", "swing"])
+        top = upcoming_hazards(days)[0]
+        self.assertEqual((top["type"], top["level"], top["day_name"]), ("wind", 3, "Domani"))
+
+    def test_forecast_hazard_alert_is_sent_once_and_again_only_if_worse(self):
+        from backend.alert_engine import AlertEngine
+        from backend import alert_engine as ae
+
+        def forecast(level):
+            hz = {"type": "wind", "level": level, "level_label": "Forte", "icon": "💨", "title": "Burrasca",
+                  "detail": "Raffiche fino a 75 km/h", "notify": True}
+            quiet = {"type": "uv", "level": 1, "level_label": "Attenzione", "icon": "☀️", "title": "UV molto alto",
+                     "detail": "", "notify": False}
+            today = settings.now_local().strftime("%Y-%m-%d")
+            return {"is_stale": False, "daily": [{"date": today, "hazards": [hz, quiet]}]}
+
+        eng = AlertEngine.__new__(AlertEngine)
+        eng.notified_forecast_hazards = {"2020-01-01:wind": 2}
+        eng._save_state = lambda: None
+        with patch("backend.forecast_service.forecast_service.fetch_open_meteo", side_effect=lambda: forecast(2)), \
+             patch.object(ae.notifier, "send_alert") as send:
+            eng.check_forecast_hazards()
+            eng._last_forecast_hazard_check = 0.0
+            eng.check_forecast_hazards()
+        self.assertEqual(send.call_count, 1)
+        self.assertEqual(send.call_args.kwargs["alert_type"], "forecast_hazard")
+        self.assertEqual(send.call_args.kwargs["priority"], "high")
+        self.assertNotIn("UV", send.call_args.kwargs["message"])
+        self.assertNotIn("2020-01-01:wind", eng.notified_forecast_hazards, "I giorni passati vanno dimenticati")
+
+        eng._last_forecast_hazard_check = 0.0
+        with patch("backend.forecast_service.forecast_service.fetch_open_meteo", side_effect=lambda: forecast(3)), \
+             patch.object(ae.notifier, "send_alert") as send:
+            eng.check_forecast_hazards()
+        self.assertEqual(send.call_count, 1, "Se il fenomeno peggiora si avvisa di nuovo")
+        self.assertEqual(send.call_args.kwargs["priority"], "urgent")
+
     def test_network_devices_parse_and_catalog_entry(self):
         from backend import network_devices as nd
 

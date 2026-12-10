@@ -296,6 +296,9 @@
                     💧 0% (asciutto)
                 </span>
                 {% endif %}
+                {% for hz in (day.hazards or [])[:2] %}
+                <span class="forecast-hazard hz-{{ hz.level_class }}" title="{{ hz.title }} ({{ hz.level_label|lower }}): {{ hz.detail }}">{{ hz.icon }} {{ hz.title }}</span>
+                {% endfor %}
                 {% if day.ensemble %}
                 <span class="forecast-reliab rel-{{ day.ensemble.level }}" title="{{ day.ensemble.rain_text }} ({{ day.ensemble.rain_pct }}% di {{ day.ensemble.members }} scenari) • massima tra {{ day.ensemble.tmax_low }}° e {{ day.ensemble.tmax_high }}°">{{ day.ensemble.label }}</span>
                 {% endif %}

@@ -1625,7 +1625,8 @@ def generate_now_highlights(
     air_quality: Optional[Dict[str, Any]] = None,
     solar_forecast: Optional[Dict[str, Any]] = None,
     nowcasting: Optional[Dict[str, Any]] = None,
-    aton_data: Optional[Dict[str, Any]] = None
+    aton_data: Optional[Dict[str, Any]] = None,
+    forecast_hazards: Optional[List[Dict[str, Any]]] = None
 ) -> List[Dict[str, Any]]:
     """
     Genera da 3 a 5 pillole sintetiche, intelligenti e azionabili in primo piano
@@ -1648,6 +1649,20 @@ def generate_now_highlights(
             "subtitle": f"{l_sub} • {l_info.get('threat_desc', '')}",
             "badge_class": l_info.get("threat_badge", "badge-danger"),
             "action_text": "Allerta WH57"
+        })
+
+    # 0b. FENOMENO PARTICOLARE PREVISTO PER OGGI O DOMANI (il più grave)
+    if forecast_hazards:
+        hz = forecast_hazards[0]
+        others = len(forecast_hazards) - 1
+        more = "" if others <= 0 else (" • e un altro avviso" if others == 1 else f" • e altri {others} avvisi")
+        highlights.append({
+            "category": "forecast_hazard",
+            "icon": hz.get("icon", "⚠️"),
+            "title": f"{hz.get('title', 'Fenomeno particolare')} {str(hz.get('day_name', '')).lower()}".strip(),
+            "subtitle": f"{hz.get('detail', '')}{more}",
+            "badge_class": {1: "badge-warning", 2: "badge-danger", 3: "badge-danger"}.get(hz.get("level"), "badge-warning"),
+            "action_text": f"Previsione • {hz.get('level_label', 'Attenzione')}"
         })
 
     # 1. PILLOLA FINESTRE & AERAZIONE (con incrocio AQI)

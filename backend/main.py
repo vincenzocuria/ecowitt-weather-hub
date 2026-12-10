@@ -51,6 +51,7 @@ async def watchdog_worker():
             # Esegue controlli bloccanti di I/O (DPC, Open-Meteo, DB compattazione) in thread pool per non bloccare l'event loop di FastAPI
             await asyncio.to_thread(engine.check_offline_watchdog)
             await asyncio.to_thread(engine.check_rain_forecast)
+            await asyncio.to_thread(engine.check_forecast_hazards)
             await asyncio.to_thread(engine.check_civil_protection_alerts)
             await asyncio.to_thread(engine.check_daily_digest)
             await asyncio.to_thread(engine.check_monthly_digest)

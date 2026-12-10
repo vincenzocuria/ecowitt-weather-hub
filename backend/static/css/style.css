@@ -9853,3 +9853,16 @@ html[data-theme] .rt-day.active, html[data-theme] .rt-seg button.active { backgr
     border-radius: 8px; padding: 0.3rem 0.45rem; font: inherit;
 }
 .vmc-auto-row input[type="number"] { width: 4.2rem; }
+
+/* Fenomeni particolari nelle previsioni: etichetta sulla scheda del giorno e riga nel dettaglio */
+.forecast-hazard { display: inline-block; max-width: 100%; margin-top: 4px; font-size: 0.66rem; font-weight: 700; padding: 1px 7px; border-radius: 999px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.forecast-hazard.hz-attenzione, .day-hazard.hz-attenzione { color: #eab308; background: rgba(234, 179, 8, 0.14); }
+.forecast-hazard.hz-forte, .day-hazard.hz-forte { color: #f97316; background: rgba(249, 115, 22, 0.16); }
+.forecast-hazard.hz-estremo, .day-hazard.hz-estremo { color: #ef4444; background: rgba(239, 68, 68, 0.16); }
+.day-hazards { display: flex; flex-direction: column; gap: 6px; margin: 10px 0; }
+.day-hazard { display: flex; align-items: center; gap: 10px; padding: 8px 12px; border-radius: 12px; }
+.day-hazard-icon { font-size: 1.3rem; }
+.day-hazard-text { display: flex; flex-direction: column; flex: 1; min-width: 0; }
+.day-hazard-text strong { font-size: 0.9rem; }
+.day-hazard-text small { font-size: 0.78rem; color: var(--text); opacity: 0.85; }
+.day-hazard-level { font-size: 0.68rem; font-weight: 800; text-transform: uppercase; letter-spacing: 0.04em; white-space: nowrap; }

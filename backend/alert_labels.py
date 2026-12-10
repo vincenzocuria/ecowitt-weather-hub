@@ -48,6 +48,7 @@ ALERT_LABELS = {
     "presence_home": ("A casa", "🏠"),
     "rain": ("Pioggia", "🌧️"),
     "rain_forecast": ("Pioggia in arrivo", "☔"),
+    "forecast_hazard": ("Meteo particolare previsto", "⚠️"),
     "rain_start": ("Inizio pioggia", "🌧️"),
     "record": ("Record", "🏆"),
     "soil_dry": ("Terreno secco", "🌱"),

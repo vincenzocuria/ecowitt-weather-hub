@@ -196,7 +196,13 @@ def build_analytics_context(latest: dict) -> dict:
     }
 
     # 5. Generazione Pillole Dinamiche "Cosa devo sapere ora"
-    ctx["now_highlights"] = generate_now_highlights(latest, ctx, air_quality, solar_forecast, rain_nowcast, aton_data=aton_curr)
+    try:
+        forecast_hazards = (forecast_service.fetch_open_meteo() or {}).get("hazards") or []
+    except Exception:
+        forecast_hazards = []
+    ctx["forecast_hazards"] = forecast_hazards
+    ctx["now_highlights"] = generate_now_highlights(latest, ctx, air_quality, solar_forecast, rain_nowcast,
+                                                    aton_data=aton_curr, forecast_hazards=forecast_hazards)
 
 
     return ctx
