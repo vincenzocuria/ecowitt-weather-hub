@@ -11,6 +11,7 @@ from fastapi.staticfiles import StaticFiles
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse, RedirectResponse, FileResponse
 import uvicorn
+from backend.helpers.security import install_token_redaction, request_is_https
 
 # Assicura che la root del progetto sia sempre nel PYTHONPATH
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
@@ -41,6 +42,7 @@ from backend.vmc_automation import vmc_automation
 
 # Setup Logging
 logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(message)s")
+install_token_redaction()
 logger = logging.getLogger("weather_hub")
 
 # Background Watchdog, Daily Digest, Evening Energy Digest & Nightly DB Maintenance Loop
@@ -64,7 +66,7 @@ async def watchdog_worker():
             latest_e = aton_service.latest_data or await asyncio.to_thread(get_latest_energy) or {}
             # build_analytics_context può interrogare Open-Meteo (qualità aria): fuori dall'event loop
             an_ctx = await asyncio.to_thread(build_analytics_context, latest_w)
-            ha_sum = homeassistant_service.get_summary(latest_e, an_ctx.get("drying_index") if an_ctx else None)
+            ha_sum = homeassistant_service.get_summary(latest_e, an_ctx.get("laundry") if an_ctx else None)
             await asyncio.to_thread(engine.evaluate_smartthings_automations, ha_sum, latest_w, latest_e)
 
             # Automazioni Climatizzatori (Fujitsu FGLair, LG ThinQ - Spegnimento/Accensione Autonoma & Notifiche)
@@ -234,6 +236,7 @@ async def auth_middleware(request: Request, call_next):
             max_age=315360000,
             path="/",
             httponly=True,
+            secure=request_is_https(request),
             samesite="lax"
         )
 

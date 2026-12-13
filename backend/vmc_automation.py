@@ -12,7 +12,9 @@ di priorità:
    dormire e si smaltisce l'umidità/CO2 accumulata nella notte, così la notte resta silenziosa
 5. giorno -> velocità scelta (di solito 2)
 
-Un comando parte solo quando la modalità giusta cambia, per non tempestare il cloud Helty.
+Un comando parte solo quando la modalità giusta cambia, per non tempestare il cloud Helty; se la
+VMC lo rifiuta si riprova sempre più di rado (fino a ogni 2 ore) e dopo qualche rifiuto arriva
+una notifica.
 Se qualcuno cambia la ventola a mano (app, pannello, app Helty), l'automazione se ne accorge e
 si mette in pausa per qualche ora su quella ventola, poi riprende da sola.
 """
@@ -53,6 +55,10 @@ DEFAULTS: Dict[str, Any] = {
 }
 CONFIRM_GRACE_SEC = 600       # dopo un nostro comando, il cloud può metterci minuti a riportare lo stato
 TICK_SEC = 60
+# Dopo un comando rifiutato si aspetta sempre di più prima di riprovare: ogni tentativo sveglia
+# il pannello (Helty chiede di farlo di rado) e una VMC che non risponde non guarisce a forza di comandi
+RETRY_DELAYS_MIN = (5, 15, 30, 60, 120)
+ALERT_AFTER_FAILURES = 3      # dopo tanti rifiuti di fila (~20 minuti) arriva una notifica, una sola volta
 
 
 # --------------------------------------------------------------------------- DB
@@ -241,7 +247,31 @@ class VmcAutomation:
     def _st(self, eid: str) -> Dict[str, Any]:
         return self.state.setdefault(eid, {"last_cmd": None, "last_cmd_at": None, "paused_until": None,
                                            "humid": False, "humid_since": None, "humid_start": None,
-                                           "humid_giveup": None, "reason": None, "desired": None, "error": None})
+                                           "humid_giveup": None, "reason": None, "desired": None, "error": None,
+                                           "fail_count": 0, "retry_at": None, "fail_seen": None, "alerted": False})
+
+    def _clear_failures(self, eid: str, st: Dict[str, Any], cur: Optional[str]) -> None:
+        """La VMC risponde di nuovo: si torna ai comandi normali e, se era partito l'avviso, lo si dice."""
+        if st["fail_count"] and st["alerted"]:
+            logger.info("VMC %s risponde di nuovo (%s)", eid, mode_label(cur))
+            self._notify(eid, "vmc_command_recovered", "🌀 VMC di nuovo comandabile",
+                         f"La VMC {self._name(eid)} risponde di nuovo ai comandi ({mode_label(cur)}).", "normal")
+        st.update(fail_count=0, retry_at=None, fail_seen=None, alerted=False, error=None)
+
+    def _name(self, eid: str) -> str:
+        for d in self.fans():
+            if d.get("raw_id") == eid:
+                return str(d.get("name") or eid).strip()
+        return eid
+
+    @staticmethod
+    def _notify(eid: str, alert_type: str, title: str, message: str, priority: str) -> None:
+        try:
+            from backend.notifier import notifier
+            notifier.send_alert(alert_type=alert_type, title=title, message=message,
+                                priority=priority, extra_data={"device_id": eid})
+        except Exception as e:
+            logger.error("VMC %s: notifica non inviata: %s", eid, e)
 
     @staticmethod
     def outdoor_dew(now: datetime) -> Optional[float]:
@@ -300,6 +330,7 @@ class VmcAutomation:
             "desired_label": mode_label(st["desired"]),
             "paused_until": st["paused_until"].strftime("%H:%M") if paused else None,
             "error": st["error"],
+            "retry_at": st["retry_at"].strftime("%H:%M") if st["retry_at"] and st["retry_at"] > now else None,
         }
 
     async def _apply(self, eid: str, mode: str) -> Dict[str, Any]:
@@ -322,12 +353,25 @@ class VmcAutomation:
         cur = current_mode(dev)
         if cur is None:
             return None  # ventola offline o stato non ancora letto
+        if cur == "off":
+            # Le VMC restano accese H24 e spegnerle è solo una scelta di chi usa l'app: l'automazione
+            # non la riaccende mai da sola, riprende quando qualcuno la riaccende
+            if st["fail_count"]:
+                self._clear_failures(eid, st, cur)
+            st.update(last_cmd=None, paused_until=None, reason="Spenta a mano: riprende quando la riaccendi")
+            return None
+
+        # Comandi rifiutati in corso: se la VMC ha cambiato stato (da sola o a mano) risponde di nuovo
+        manual_while_failing = False
+        if st["fail_count"] and (cur != st["fail_seen"] or cur == mode):
+            manual_while_failing = cur != mode
+            self._clear_failures(eid, st, cur)
 
         # Cambio a mano: lo stato non è né quello che abbiamo mandato noi né quello che manderemmo
         recent = st["last_cmd_at"] and (now - st["last_cmd_at"]).total_seconds() < CONFIRM_GRACE_SEC
         if st["last_cmd"] and not recent and cur == st.get("prev") and cur != mode:
             st["last_cmd"] = None  # ancora com'era prima del comando: non è arrivato, si rimanda
-        if st["last_cmd"] and cur not in (st["last_cmd"], mode) and not recent:
+        if manual_while_failing or (st["last_cmd"] and cur not in (st["last_cmd"], mode) and not recent):
             st["paused_until"] = now + timedelta(hours=cfg["pause_hours"])
             st["last_cmd"] = None
             logger.info("VMC %s cambiata a mano (%s): automazione in pausa fino alle %s",
@@ -341,16 +385,31 @@ class VmcAutomation:
             st["last_cmd"] = mode
             return None
 
+        if st["retry_at"] and st["retry_at"] > now:
+            return None  # l'ultimo comando è stato rifiutato: si aspetta prima di riprovare
+
         if dev.get("auto") and dev.get("auto_entity_id"):
             # L'Auto Helty deciderebbe da sola la velocità: la togliamo, comanda l'automazione
             await self.hass.call_service("switch", "turn_off", dev["auto_entity_id"], refresh=False)
         res = await self._apply(eid, mode)
         if res.get("success"):
+            self._clear_failures(eid, st, mode)
             st.update(last_cmd=mode, last_cmd_at=now, prev=cur, error=None)
             logger.info("VMC %s: %s -> %s (%s)", eid, mode_label(cur), mode_label(mode), reason)
             return mode
-        st["error"] = res.get("error") or "comando non riuscito"
-        logger.warning("VMC %s: comando %s non riuscito: %s", eid, mode, st["error"])
+        st["fail_count"] += 1
+        delay = RETRY_DELAYS_MIN[min(st["fail_count"], len(RETRY_DELAYS_MIN)) - 1]
+        st.update(error=res.get("error") or "comando non riuscito", fail_seen=cur,
+                  retry_at=now + timedelta(minutes=delay))
+        logger.warning("VMC %s: comando %s non riuscito (%d° di fila), riprovo alle %s: %s",
+                       eid, mode, st["fail_count"], st["retry_at"].strftime("%H:%M"), st["error"])
+        if st["fail_count"] >= ALERT_AFTER_FAILURES and not st["alerted"]:
+            st["alerted"] = True
+            self._notify(eid, "vmc_command_failed", "🌀 La VMC non risponde ai comandi",
+                         f"La VMC {self._name(eid)} rifiuta i comandi da {st['fail_count']} tentativi "
+                         f"(resta in {mode_label(cur)}, doveva andare in {mode_label(mode)}). "
+                         f"Riprovo sempre più di rado, fino a ogni 2 ore. Se continua, spegnila e "
+                         f"riaccendila dall'interruttore.", "normal")
         return None
 
     async def tick(self, now: Optional[datetime] = None) -> List[str]:

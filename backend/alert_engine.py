@@ -18,6 +18,19 @@ SOIL_HYSTERESIS_PCT = 5.0
 
 logger = logging.getLogger("ecowitt_alert_engine")
 
+def laundry_is_good_outside(weather: Optional[Dict[str, Any]]) -> bool:
+    """A fine lavaggio: il meteo di adesso è adatto a stendere fuori? (indice bucato >= 60, di giorno)"""
+    if not weather or weather.get("temp_c") is None:
+        return False
+    from backend.analytics import evaluate_laundry_index
+    solar = weather.get("solar_radiation") or 0.0
+    if solar <= 0.0:
+        return False  # di notte "stendi al sole" non ha senso
+    idx = evaluate_laundry_index(weather.get("temp_c"), weather.get("humidity"), weather.get("wind_speed_kmh"),
+                                 solar, weather.get("rain_rate_mm_hr") or 0.0)
+    return (idx.get("score") or 0) >= 60
+
+
 class AlertEngine:
     def __init__(self):
         self._state_file = os.path.join(settings.DATA_DIR, "alert_state.json")
@@ -652,9 +665,7 @@ class AlertEngine:
         # 2. Controllo se sta già piovendo ora
         rain_rate = data.get("rain_rate_mm_hr", 0.0) or 0.0
         daily_rain = data.get("daily_rain_mm", 0.0) or 0.0
-        if rain_rate > 0.0 or (self.is_raining and daily_rain >= 0.5):
-            logger.info("Controllo irrigazione suolo: precipitazioni attualmente in corso, notifica non necessaria.")
-            return
+        raining_now = rain_rate > 0.0 or (self.is_raining and daily_rain >= 0.5)
 
         # 3. Controllo previsione meteo pioggia nelle prossime ore (Open-Meteo ECMWF/ICON)
         from backend.forecast_service import forecast_service
@@ -675,10 +686,9 @@ class AlertEngine:
         except Exception as e:
             logger.warning(f"Errore verifica previsione pioggia per allerta suolo: {e}")
 
-        # Se pioverà a breve, sopprime con intelligenza l'avviso di annaffiare per risparmiare acqua
-        if rain_imminent:
-            logger.info(f"Avviso irrigazione suolo soppresso: {rain_forecast_str}")
-            return
+        # Con pioggia in corso o in arrivo non si consiglia di annaffiare. Gli avvisi di terreno
+        # saturo e di ripristino restano attivi: è proprio sotto la pioggia che servono.
+        skip_dry_alert = raining_now or rain_imminent
 
         # 4. Calcolo consiglio sull'orario ideale di irrigazione (evita ore calde / pieno sole)
         local_hour = settings.now_local().hour
@@ -702,7 +712,7 @@ class AlertEngine:
             # Caso A: Terreno Secco (sotto soglia minima)
             if value <= settings.SOIL_MOISTURE_LOW_THRESHOLD:
                 last_time = self.last_soil_alert.get(channel, 0.0)
-                if (now - last_time) >= (settings.SOIL_MOISTURE_COOLDOWN_MIN * 60):
+                if not skip_dry_alert and (now - last_time) >= (settings.SOIL_MOISTURE_COOLDOWN_MIN * 60):
                     self.last_soil_alert[channel] = now
                     self.soil_dry_active[channel] = True
                     self._save_state()
@@ -1646,8 +1656,7 @@ class AlertEngine:
             
             if was_running and current_job == "finish":
                 logger.info("[SMART-AUTOMATION] Lavatrice ha completato il ciclo di lavaggio!")
-                drying_synergy = smartthings_data.get("laundry_drying_synergy")
-                if drying_synergy and drying_synergy.get("optimal"):
+                if laundry_is_good_outside(weather_data):
                     msg = "🫧 Ciclo di lavaggio completato! Il meteo all'esterno è ideale per stendere il bucato al sole ☀️"
                 else:
                     msg = "🫧 Ciclo di lavaggio completato! Ricordati di ritirare o stendere il bucato."

@@ -44,6 +44,8 @@ ALERT_LABELS = {
     "monthly_digest": ("Riepilogo del mese", "📊"),
     "offline": ("Stazione offline", "📡"),
     "db_backup_failed": ("Backup del database non riuscito", "💾"),
+    "vmc_command_failed": ("VMC non risponde", "🌀"),
+    "vmc_command_recovered": ("VMC di nuovo comandabile", "🌀"),
     "online": ("Stazione online", "🟢"),
     "presence_away": ("Fuori casa", "🚶"),
     "presence_home": ("A casa", "🏠"),

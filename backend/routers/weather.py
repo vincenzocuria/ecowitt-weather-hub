@@ -56,6 +56,16 @@ logger = logging.getLogger("weather_hub")
 
 router = APIRouter(tags=["Weather & Analytics"])
 
+def forecast_rain_next_24h_mm() -> float:
+    """Pioggia prevista nelle prossime 24 ore (0 se la previsione non è disponibile)."""
+    try:
+        fc = forecast_service.fetch_open_meteo() or {}
+        return round(sum(float(h.get("rain_mm") or 0.0) for h in (fc.get("hourly_next_36h") or [])[:24]), 1)
+    except Exception as e:
+        logger.debug(f"Pioggia prevista non disponibile per il consiglio irrigazione: {e}")
+        return 0.0
+
+
 def process_weather_data(raw_data: dict):
     try:
         parsed = parse_ecowitt_payload(raw_data)
@@ -121,7 +131,7 @@ def build_analytics_context(latest: dict) -> dict:
         soil_moisture_pct=soil_ch1,
         temp_c=temp_c,
         solar_rad=solar,
-        rain_forecast_24h_mm=0.0,
+        rain_forecast_24h_mm=forecast_rain_next_24h_mm(),
         recent_rain_48h_mm=rain_totals.get("rain_48h", 0.0),
         et_mm=et_mm,
         dry_threshold=float(irr_cfg.get("soil_dry_threshold", 48.0)),
@@ -383,7 +393,7 @@ def api_live():
 
     ha_sum = homeassistant_service.get_summary(
         aton_service.latest_data or get_latest_energy() or {},
-        analytics_ctx.get("drying_index") if analytics_ctx else None
+        analytics_ctx.get("laundry") if analytics_ctx else None
     )
     clean_latest["smartthings"] = ha_sum
     clean_latest["smartthings_enabled"] = True

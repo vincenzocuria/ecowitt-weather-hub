@@ -10,6 +10,7 @@ from fastapi import APIRouter, Request
 from fastapi.responses import HTMLResponse, RedirectResponse
 from fastapi.templating import Jinja2Templates
 from markupsafe import Markup, escape
+from backend.helpers.security import request_is_https
 
 from backend.records_view import HISTORY_CATS, TITLES as REC_TITLES, build_monthly_view, build_records_view, format_day
 from backend.alert_labels import ALERT_CATEGORIES, alert_icon, alert_label, build_alert_days
@@ -125,6 +126,7 @@ async def login_submit(request: Request):
             max_age=315360000,  # 10 anni
             path="/",
             httponly=True,
+            secure=request_is_https(request),
             samesite="lax"
         )
         return response

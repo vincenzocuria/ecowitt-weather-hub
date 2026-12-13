@@ -391,6 +391,26 @@
 // Cache dei dispositivi caricati dal server
 let devicesCatalog = {{ devices|tojson|safe }};
 let currentOpenDeviceId = null;
+// L'aggiornamento automatico non deve cancellare ciò che si sta scrivendo nel dettaglio
+let modalLastInputAt = 0;
+const MODAL_EDIT_HOLD_MS = 45000;
+function modalIsBeingEdited() {
+    const body = document.getElementById('modal-device-body');
+    if (!body) return false;
+    const el = document.activeElement;
+    const typing = el && body.contains(el) && ['INPUT', 'SELECT', 'TEXTAREA'].includes(el.tagName);
+    return typing || (Date.now() - modalLastInputAt) < MODAL_EDIT_HOLD_MS;
+}
+document.addEventListener('input', (ev) => {
+    const body = document.getElementById('modal-device-body');
+    // Cursori e interruttori inviano subito il comando: non sono una modifica in sospeso
+    if (body && body.contains(ev.target) && !['range', 'checkbox', 'radio'].includes(ev.target.type)) modalLastInputAt = Date.now();
+});
+document.addEventListener('click', (ev) => {
+    // Un pulsante premuto nel dettaglio (salva, invia) chiude la modifica: si torna ad aggiornare
+    const body = document.getElementById('modal-device-body');
+    if (body && body.contains(ev.target) && ev.target.closest('button')) modalLastInputAt = 0;
+});
 
 // Filtri: categoria (chip) + ricerca testuale + preferiti
 let deviceFavorites = {{ (favorites or [])|tojson }};
@@ -723,7 +743,7 @@ async function fetchDevicesData() {
         updateDevicesGridInDOM(devicesCatalog);
 
         // Se un modale è aperto, aggiorna i dettagli
-        if (currentOpenDeviceId) {
+        if (currentOpenDeviceId && !modalIsBeingEdited()) {
             renderModalContent(currentOpenDeviceId);
         }
     } catch (e) {

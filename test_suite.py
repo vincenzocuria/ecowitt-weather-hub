@@ -1266,6 +1266,43 @@ class TestEcowittHub(unittest.TestCase):
         self.assertEqual(minutes_late("2026-12-10T10:00:00+00:00", now), 120.0)
         self.assertIsNone(minutes_late("non una data", now))
 
+    def test_soil_saturated_alert_still_fires_while_raining_but_watering_advice_does_not(self):
+        from backend.alert_engine import AlertEngine
+        from backend import alert_engine as ae
+
+        eng = AlertEngine()
+        eng._save_state = lambda: None
+        eng.last_soil_alert, eng.last_soil_wet_alert = {}, {}
+        sent = []
+        with patch.object(ae.notifier, "send_alert", side_effect=lambda **kw: sent.append(kw["alert_type"])), \
+             patch("backend.database.get_sensor_aliases", return_value={}), \
+             patch("backend.forecast_service.forecast_service.fetch_open_meteo", return_value={}):
+            wet = settings.SOIL_MOISTURE_HIGH_THRESHOLD + 2
+            dry = settings.SOIL_MOISTURE_LOW_THRESHOLD - 2
+            eng._check_soil_moisture({"soil_moisture": {"ch1": wet, "ch2": dry}, "rain_rate_mm_hr": 4.0}, time.time())
+        self.assertEqual(sent, ["soil_wet"])
+
+    def test_laundry_advice_at_wash_end_follows_current_weather(self):
+        from backend.alert_engine import laundry_is_good_outside
+
+        self.assertTrue(laundry_is_good_outside({"temp_c": 27.0, "humidity": 40.0, "wind_speed_kmh": 12.0, "solar_radiation": 650.0}))
+        self.assertFalse(laundry_is_good_outside({"temp_c": 27.0, "humidity": 40.0, "wind_speed_kmh": 12.0, "solar_radiation": 650.0, "rain_rate_mm_hr": 1.2}))
+        self.assertFalse(laundry_is_good_outside({"temp_c": 22.0, "humidity": 45.0, "wind_speed_kmh": 10.0, "solar_radiation": 0.0}), "Di notte no")
+        self.assertFalse(laundry_is_good_outside({}))
+
+    def test_token_is_masked_in_access_log_and_cookie_is_secure_over_https(self):
+        from backend.helpers.security import redact_token, request_is_https
+
+        self.assertEqual(redact_token("/?token=abc123&x=1"), "/?token=***&x=1")
+        self.assertEqual(redact_token("/api/latest?x=1&KEY=zzz"), "/api/latest?x=1&KEY=***")
+        self.assertEqual(redact_token("/api/latest"), "/api/latest")
+
+        class Req:
+            def __init__(self, headers, scheme):
+                self.headers, self.url = headers, type("U", (), {"scheme": scheme})()
+        self.assertTrue(request_is_https(Req({"x-forwarded-proto": "https"}, "http")))
+        self.assertFalse(request_is_https(Req({}, "http")))
+
     def test_network_devices_parse_and_catalog_entry(self):
         from backend import network_devices as nd
 
@@ -1593,7 +1630,10 @@ class TestEcowittHub(unittest.TestCase):
         """Testa la stima di produzione fotovoltaico e finestra elettrodomestici."""
         from backend.forecast_service import forecast_service
 
-        res = forecast_service.fetch_solar_forecast(aton_data={"soc": 45, "p_solare": 1500, "p_utenze": 600})
+        # Previsione fissa: con quella vera il risultato dipendeva dalla stagione e dalla rete
+        sunny = {"daily": [{"radiation_mj_m2": 20.0}, {"radiation_mj_m2": 22.0}]}
+        with patch.object(forecast_service, "fetch_open_meteo", return_value=sunny):
+            res = forecast_service.fetch_solar_forecast(aton_data={"soc": 45, "p_solare": 1500, "p_utenze": 600})
         self.assertGreater(res["tomorrow_est_kwh"], 5.0)
         self.assertIn("11:00", res["best_appliances_window"])
         self.assertIsNotNone(res["battery_100_est"])
@@ -3277,4 +3317,64 @@ def test_vmc_automation_modes_and_manual_pause():
     hass.calls.clear()
     assert asyncio.run(auto.tick(datetime(2026, 11, 27, 21, 5, tzinfo=tz))) == ["fan.test_vmc"]
     assert hass.calls == [("fan", "set_preset_mode", {"preset_mode": "night"})]
+    # spenta a mano dall'app: non la riaccende mai da sola, nemmeno dopo ore
+    hass.dev.update(is_on=False, preset_mode=None, fan_speed_level=None)
+    hass.calls.clear()
+    for h in (0, 1, 4, 12, 30):
+        assert asyncio.run(auto.tick(datetime(2026, 11, 27, 21, 10, tzinfo=tz) + timedelta(hours=h))) == []
+    assert hass.calls == []
+    # riaccesa: riprende subito con la modalità giusta, senza pausa
+    hass.dev.update(is_on=True, fan_speed_level=1)
+    assert asyncio.run(auto.tick(datetime(2026, 11, 29, 15, 0, tzinfo=tz))) == ["fan.test_vmc"]
+    conn = V.get_connection(); conn.execute("DELETE FROM vmc_automation"); conn.commit(); conn.close()
+
+
+def test_vmc_automation_backs_off_when_commands_are_refused():
+    import asyncio
+    from datetime import datetime, timedelta
+    from zoneinfo import ZoneInfo
+    from backend import vmc_automation as V
+
+    tz = ZoneInfo("Europe/Rome")
+    day = datetime(2026, 12, 12, 10, 0, tzinfo=tz)
+    eid = "fan.test_vmc_refuse"
+
+    class RefusingHass:
+        def __init__(self):
+            self.dev = {"raw_id": eid, "name": "Camera ", "is_vmc": True, "is_online": True, "is_on": True,
+                        "fan_speed_level": None, "preset_mode": "night", "preset_modes": ["boost", "night"],
+                        "humidity": 55.0, "temp_indoor": 19.0, "temp_outdoor": 12.0}
+            self.calls, self.ok = [], False
+        def get_catalog_devices(self): return [dict(self.dev)]
+        async def call_service(self, domain, service, eid=None, data=None, refresh=True):
+            self.calls.append((service, data))
+            return {"success": True} if self.ok else {"success": False, "error": "HTTP 500"}
+
+    V.init_table()
+    V.save_config(eid, {"enabled": True, "day_speed": 2})
+    hass = RefusingHass()
+    auto = V.VmcAutomation(hass=hass)
+    alerts = []
+    auto._notify = lambda e, t, title, msg, prio: alerts.append(t)
+    run = lambda minutes: asyncio.run(auto.tick(day + timedelta(minutes=minutes)))
+
+    # una volta al minuto per 4 ore: i tentativi si diradano (0, 5, 20, 50, 110, 230 minuti)
+    for m in range(0, 240):
+        run(m)
+    assert len(hass.calls) == 6, hass.calls
+    assert alerts == ["vmc_command_failed"]  # una sola notifica, al terzo rifiuto
+    assert auto.status(eid, day + timedelta(minutes=240))["retry_at"] == "15:50"
+
+    # qualcuno la mette in boost dall'app Helty: risponde di nuovo, automazione in pausa
+    hass.dev.update(preset_mode="boost")
+    assert run(241) == []
+    assert alerts == ["vmc_command_failed", "vmc_command_recovered"]
+    st = auto.status(eid, day + timedelta(minutes=241))
+    assert st["retry_at"] is None and st["error"] is None and st["paused_until"] == "17:01"
+
+    # finita la pausa il comando parte subito e va a buon fine
+    hass.ok = True
+    calls_before = len(hass.calls)
+    assert run(241 + 3 * 60) == [eid]
+    assert len(hass.calls) == calls_before + 1
     conn = V.get_connection(); conn.execute("DELETE FROM vmc_automation"); conn.commit(); conn.close()
