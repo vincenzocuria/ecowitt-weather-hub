@@ -52,8 +52,11 @@ DEFAULTS: Dict[str, Any] = {
     "fc_min_indoor": 24.0,    # free cooling solo se dentro fa caldo...
     "fc_delta": 2.0,          # ...e fuori ci sono almeno N gradi in meno
     "pause_hours": 3,
+    "fc_reminded": False,     # free cooling spento: avviso "è il momento di riprovarlo" già mandato
 }
 FC_HYSTERESIS = 1.0           # free cooling già attivo: resta finché non si scende di 1 grado sotto le soglie
+FC_REMIND_AFTER_MIN = 30      # l'avviso parte se il free cooling servirebbe da almeno N minuti...
+FC_REMIND_HOURS = (9, 22)     # ...e solo in orari in cui si può provare subito
 FC_REFUSED_HOURS = 6          # se la VMC rifiuta il free cooling si segue il programma normale per N ore
 CONFIRM_GRACE_SEC = 600       # dopo un nostro comando, il cloud può metterci minuti a riportare lo stato
 TICK_SEC = 60
@@ -105,6 +108,10 @@ def save_config(entity_id: str, data: Dict[str, Any]) -> Dict[str, Any]:
         cfg["enabled"] = bool(data["enabled"])
     if "free_cooling" in data:
         cfg["free_cooling"] = bool(data["free_cooling"])
+        if cfg["free_cooling"]:
+            cfg["fc_reminded"] = False  # riacceso: se un giorno si rispegne, l'avviso può tornare
+    if "fc_reminded" in data:
+        cfg["fc_reminded"] = bool(data["fc_reminded"])
     for key in ("night_start", "night_end"):
         if key in data:
             cfg[key] = _hhmm(data[key], cfg[key])
@@ -185,6 +192,13 @@ def desired_mode(dev: Dict[str, Any], cfg: Dict[str, Any], now: datetime, humid_
     return mode, reason + note, humid_active
 
 
+def free_cooling_useful(dev: Dict[str, Any], cfg: Dict[str, Any], slack: float = 0.0) -> bool:
+    """Dentro fa caldo e fuori è abbastanza più fresco (slack: tolleranza quando è già attivo)."""
+    t_in, t_out = dev.get("temp_indoor"), dev.get("temp_outdoor")
+    return ("free_cooling" in (dev.get("preset_modes") or []) and t_in is not None and t_out is not None
+            and t_in >= cfg["fc_min_indoor"] - slack and t_out <= t_in - cfg["fc_delta"] + slack)
+
+
 def _base_mode(dev: Dict[str, Any], cfg: Dict[str, Any], now: datetime, humid_active: bool) -> Tuple[str, str]:
     night = in_night(now, cfg["night_start"], cfg["night_end"])
     hum = dev.get("humidity")
@@ -196,8 +210,7 @@ def _base_mode(dev: Dict[str, Any], cfg: Dict[str, Any], now: datetime, humid_ac
     presets = dev.get("preset_modes") or []
     # Isteresi: con la temperatura che balla sulla soglia non si cambia modalità ogni minuto
     slack = FC_HYSTERESIS if dev.get("preset_mode") == "free_cooling" else 0.0
-    if (cfg["free_cooling"] and "free_cooling" in presets and t_in is not None and t_out is not None
-            and t_in >= cfg["fc_min_indoor"] - slack and t_out <= t_in - cfg["fc_delta"] + slack):
+    if cfg["free_cooling"] and free_cooling_useful(dev, cfg, slack):
         return "preset:free_cooling", f"Free cooling: dentro {t_in:.1f}°C, fuori {t_out:.1f}°C"
 
     if night:
@@ -253,7 +266,7 @@ class VmcAutomation:
                                            "humid": False, "humid_since": None, "humid_start": None,
                                            "humid_giveup": None, "reason": None, "desired": None, "error": None,
                                            "fail_count": 0, "retry_at": None, "fail_seen": None, "alerted": False,
-                                           "prev": None, "was_off": False, "fc_refused_until": None})
+                                           "prev": None, "was_off": False, "fc_refused_until": None, "fc_useful_since": None})
 
     def _clear_failures(self, eid: str, st: Dict[str, Any], cur: Optional[str]) -> None:
         """La VMC risponde di nuovo: si torna ai comandi normali e, se era partito l'avviso, lo si dice."""
@@ -435,6 +448,26 @@ class VmcAutomation:
                          f"riaccendila dall'interruttore.", "normal")
         return None
 
+    def _remind_free_cooling(self, dev: Dict[str, Any], now: datetime) -> None:
+        """Free cooling spento ma servirebbe: lo si ricorda una volta sola per tutta la casa, senza accendere nulla."""
+        eid = dev["raw_id"]
+        cfg, st = get_config(eid), self._st(eid)
+        if not cfg["enabled"] or cfg["free_cooling"] or cfg["fc_reminded"] or not free_cooling_useful(dev, cfg):
+            st["fc_useful_since"] = None
+            return
+        st["fc_useful_since"] = st["fc_useful_since"] or now
+        if (now - st["fc_useful_since"]).total_seconds() < FC_REMIND_AFTER_MIN * 60:
+            return
+        if not FC_REMIND_HOURS[0] <= now.hour < FC_REMIND_HOURS[1]:
+            return
+        for d in self.fans():  # prima si segna, così un errore non fa ripetere l'avviso ogni minuto
+            if not get_config(d["raw_id"])["free_cooling"]:
+                save_config(d["raw_id"], {"fc_reminded": True})
+        self._notify(eid, "vmc_free_cooling_reminder", "🍃 È il momento di riprovare il free cooling",
+                     f"In {self._name(eid)} ci sono {dev['temp_indoor']:.0f}°C e fuori {dev['temp_outdoor']:.0f}°C. "
+                     "Il free cooling automatico delle VMC è spento perché d'inverno lo rifiutavano: prova il "
+                     "pulsante Free cooling e, se funziona, riaccendilo nelle impostazioni della VMC.", "normal")
+
     async def tick(self, now: Optional[datetime] = None) -> List[str]:
         now = now or datetime.now(settings.get_tz())
         sent = []
@@ -442,6 +475,7 @@ class VmcAutomation:
             try:
                 if await self.evaluate(dev, now):
                     sent.append(dev["raw_id"])
+                self._remind_free_cooling(dev, now)
             except Exception as e:  # una ventola che sbaglia non ferma le altre
                 logger.error("VMC %s: errore automazione: %s", dev.get("raw_id"), e)
         return sent

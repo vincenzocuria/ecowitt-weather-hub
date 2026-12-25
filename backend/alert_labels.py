@@ -46,6 +46,7 @@ ALERT_LABELS = {
     "db_backup_failed": ("Backup del database non riuscito", "💾"),
     "vmc_command_failed": ("VMC non risponde", "🌀"),
     "vmc_command_recovered": ("VMC di nuovo comandabile", "🌀"),
+    "vmc_free_cooling_reminder": ("Free cooling da riprovare", "🍃"),
     "online": ("Stazione online", "🟢"),
     "presence_away": ("Fuori casa", "🚶"),
     "presence_home": ("A casa", "🏠"),

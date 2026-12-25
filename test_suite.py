@@ -3384,6 +3384,63 @@ def test_vmc_automation_respects_manual_choices_and_does_not_flap(monkeypatch):
     assert fan.calls == ["preset:free_cooling", "speed:3", "preset:night"]
 
 
+def test_vmc_free_cooling_reminder_is_sent_once():
+    import asyncio
+    from datetime import datetime, timedelta
+    from zoneinfo import ZoneInfo
+    from backend import vmc_automation as V
+
+    ids = ("fan.test_fc_a", "fan.test_fc_b")
+    warm = {"in": 19.0, "out": 10.0}
+
+    class House:
+        calls = []
+        def get_catalog_devices(self):
+            return [{"raw_id": i, "name": i, "is_vmc": True, "is_online": True, "is_on": True, "fan_speed_level": 2,
+                     "preset_mode": None, "preset_modes": ["boost", "night", "free_cooling"],
+                     "humidity": 50.0, "temp_indoor": warm["in"], "temp_outdoor": warm["out"]} for i in ids]
+        async def call_service(self, domain, service, eid=None, data=None, refresh=True):
+            self.calls.append(data); return {"success": True}
+
+    def clean():
+        conn = V.get_connection(); conn.execute("DELETE FROM vmc_automation"); conn.commit(); conn.close()
+
+    def boot():  # nuova istanza = app riavviata
+        auto = V.VmcAutomation(hass=House())
+        auto._notify = lambda eid, kind, *rest: alerts.append(kind)
+        return auto
+
+    def run(auto, start, minutes):
+        for m in range(minutes):
+            asyncio.run(auto.tick(start + timedelta(minutes=m)))
+
+    V.init_table(); clean()
+    try:
+        for i in ids:
+            V.save_config(i, {"enabled": True, "free_cooling": False})
+        at = lambda day, h: datetime(2027, 6, day, h, 0, tzinfo=ZoneInfo("Europe/Rome"))
+        alerts, auto = [], boot()
+        run(auto, at(1, 12), 40)                       # freddo: niente
+        warm.update({"in": 26.0, "out": 30.0})
+        run(auto, at(2, 12), 40)                       # caldo, ma fuori è peggio: niente
+        warm.update({"in": 26.0, "out": 20.0})
+        run(auto, at(3, 2), 40)                        # servirebbe, ma è notte: niente
+        assert alerts == []
+        run(auto, at(3, 12), 25)
+        run(auto, at(3, 13), 40)
+        run(boot(), at(4, 12), 40)                     # nemmeno dopo un riavvio, né per l'altra stanza
+        assert alerts == ["vmc_free_cooling_reminder"]
+        assert not any((d or {}).get("preset_mode") == "free_cooling" for d in House.calls)  # non accende niente da solo
+        # riacceso e poi rispento: l'avviso può tornare
+        for i in ids:
+            V.save_config(i, {"free_cooling": True})
+            V.save_config(i, {"free_cooling": False})
+        run(boot(), at(5, 12), 40)
+        assert alerts == ["vmc_free_cooling_reminder"] * 2
+    finally:
+        clean()
+
+
 def test_vmc_automation_backs_off_when_commands_are_refused():
     import asyncio
     from datetime import datetime, timedelta
