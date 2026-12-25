@@ -3276,7 +3276,12 @@ def test_vmc_automation_modes_and_manual_pause():
     # la spinta che non fa scendere l'umidità viene abbandonata dopo humid_check_min
     auto0 = V.VmcAutomation(hass=None)
     st0 = auto0._st("fan.x")
-    dev_h = dict(humid, raw_id="fan.x")
+    # finché la VMC non esegue la spinta (ferma a velocità 2) il conto non parte e non ci si arrende
+    stuck = dict(humid, raw_id="fan.x")
+    for minutes in (0, 60, 121, 300):
+        assert auto0._humidity_mode(stuck, cfg, st0, day - timedelta(minutes=301 - minutes), None)[0] == "speed:4"
+    assert st0["humid_since"] is None and st0["humid_giveup"] is None
+    dev_h = dict(humid, raw_id="fan.x", fan_speed_level=4)
     assert auto0._humidity_mode(dev_h, cfg, st0, day, None)[0] == "speed:4"
     assert auto0._humidity_mode(dev_h, cfg, st0, day + timedelta(minutes=60), None)[0] == "speed:4"
     m, why = auto0._humidity_mode(dev_h, cfg, st0, day + timedelta(minutes=121), None)
@@ -3329,6 +3334,56 @@ def test_vmc_automation_modes_and_manual_pause():
     conn = V.get_connection(); conn.execute("DELETE FROM vmc_automation"); conn.commit(); conn.close()
 
 
+def test_vmc_automation_respects_manual_choices_and_does_not_flap(monkeypatch):
+    import asyncio
+    from datetime import datetime, timedelta
+    from zoneinfo import ZoneInfo
+    from backend import vmc_automation as V
+
+    monkeypatch.setattr(V, "get_config", lambda eid: dict(V.DEFAULTS, enabled=True))
+    monkeypatch.setattr(V.VmcAutomation, "outdoor_dew", staticmethod(lambda now: 2.0))
+
+    class Fan:
+        def __init__(self, mode, refused=()): self.mode, self.t_in, self.calls, self.refused = mode, 20.0, [], refused
+        def get_catalog_devices(self):
+            kind, _, val = self.mode.partition(":")
+            return [{"raw_id": "fan.sim", "name": "Sim", "is_vmc": True, "is_online": True, "is_on": self.mode != "off",
+                     "fan_speed_level": int(val) if kind == "speed" else None,
+                     "preset_mode": val if kind == "preset" else None,
+                     "preset_modes": ["boost", "night", "free_cooling"],
+                     "humidity": 55.0, "temp_indoor": self.t_in, "temp_outdoor": 10.0}]
+        async def call_service(self, domain, service, eid=None, data=None, refresh=True):
+            wanted = f"speed:{data['percentage'] // 25}" if "percentage" in data else f"preset:{data['preset_mode']}"
+            self.calls.append(wanted)
+            if wanted in self.refused:
+                return {"success": False, "error": "HTTP 500"}
+            self.mode = wanted
+            return {"success": True}
+
+    def simulate(start, mode, minutes, by_hand=None, t_in=None, refused=()):
+        """Un giro al minuto; by_hand = {minuto: modalità scelta dalla persona}."""
+        fan = Fan(mode, refused)
+        auto = V.VmcAutomation(hass=fan)
+        for m in range(minutes):
+            fan.mode = (by_hand or {}).get(m, fan.mode)
+            fan.t_in = t_in(m) if t_in else fan.t_in
+            asyncio.run(auto.tick(start + timedelta(minutes=m)))
+        return fan
+
+    at = lambda h, m=0: datetime(2026, 12, 26, h, m, tzinfo=ZoneInfo("Europe/Rome"))
+    # alle 08:00 il programma scende da 3 a 2; rimessa a mano a 3, ci resta per la pausa
+    assert simulate(at(7, 50), "speed:3", 120, {60: "speed:3"}).mode == "speed:3"
+    # riaccesa scegliendo Boost: rispettato; col tasto Accendi (velocità 1): torna al programma
+    assert simulate(at(12), "speed:2", 60, {10: "off", 30: "preset:boost"}).mode == "preset:boost"
+    assert simulate(at(12), "speed:2", 60, {10: "off", 30: "speed:1"}).mode == "speed:2"
+    # temperatura che balla sui 24 °C: un solo cambio, poi si esce quando scende davvero
+    assert simulate(at(15), "speed:2", 60, t_in=lambda m: 24.1 if m % 2 else 23.9).calls == ["preset:free_cooling"]
+    assert simulate(at(15), "speed:2", 60, t_in=lambda m: 24.1 if m < 30 else 22.5).mode == "speed:2"
+    # free cooling rifiutato dalla VMC: un solo tentativo, poi si segue il programma normale
+    fan = simulate(at(21), "speed:2", 120, t_in=lambda m: 27.0, refused=("preset:free_cooling",))
+    assert fan.calls == ["preset:free_cooling", "speed:3", "preset:night"]
+
+
 def test_vmc_automation_backs_off_when_commands_are_refused():
     import asyncio
     from datetime import datetime, timedelta
@@ -3364,6 +3419,15 @@ def test_vmc_automation_backs_off_when_commands_are_refused():
     assert len(hass.calls) == 6, hass.calls
     assert alerts == ["vmc_command_failed"]  # una sola notifica, al terzo rifiuto
     assert auto.status(eid, day + timedelta(minutes=240))["retry_at"] == "15:50"
+
+    # la notte il programma vuole proprio la modalità in cui è bloccata: non è guarita, nessun avviso
+    night_at, calls_before = 13 * 60, len(hass.calls)  # 23:00
+    assert run(night_at) == [] and run(night_at + 60) == []
+    assert len(hass.calls) == calls_before and alerts == ["vmc_command_failed"]
+    # la mattina dopo rifiuta ancora: un tentativo, ma l'avviso non si ripete
+    run(24 * 60)
+    assert len(hass.calls) == calls_before + 1 and alerts == ["vmc_command_failed"]
+    day += timedelta(days=1)
 
     # qualcuno la mette in boost dall'app Helty: risponde di nuovo, automazione in pausa
     hass.dev.update(preset_mode="boost")

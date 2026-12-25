@@ -53,6 +53,8 @@ DEFAULTS: Dict[str, Any] = {
     "fc_delta": 2.0,          # ...e fuori ci sono almeno N gradi in meno
     "pause_hours": 3,
 }
+FC_HYSTERESIS = 1.0           # free cooling già attivo: resta finché non si scende di 1 grado sotto le soglie
+FC_REFUSED_HOURS = 6          # se la VMC rifiuta il free cooling si segue il programma normale per N ore
 CONFIRM_GRACE_SEC = 600       # dopo un nostro comando, il cloud può metterci minuti a riportare lo stato
 TICK_SEC = 60
 # Dopo un comando rifiutato si aspetta sempre di più prima di riprovare: ogni tentativo sveglia
@@ -192,8 +194,10 @@ def _base_mode(dev: Dict[str, Any], cfg: Dict[str, Any], now: datetime, humid_ac
         return f"speed:{speed}", f"Umidità alta ({hum:.0f}%): velocità {speed}"
 
     presets = dev.get("preset_modes") or []
+    # Isteresi: con la temperatura che balla sulla soglia non si cambia modalità ogni minuto
+    slack = FC_HYSTERESIS if dev.get("preset_mode") == "free_cooling" else 0.0
     if (cfg["free_cooling"] and "free_cooling" in presets and t_in is not None and t_out is not None
-            and t_in >= cfg["fc_min_indoor"] and t_out <= t_in - cfg["fc_delta"]):
+            and t_in >= cfg["fc_min_indoor"] - slack and t_out <= t_in - cfg["fc_delta"] + slack):
         return "preset:free_cooling", f"Free cooling: dentro {t_in:.1f}°C, fuori {t_out:.1f}°C"
 
     if night:
@@ -248,7 +252,8 @@ class VmcAutomation:
         return self.state.setdefault(eid, {"last_cmd": None, "last_cmd_at": None, "paused_until": None,
                                            "humid": False, "humid_since": None, "humid_start": None,
                                            "humid_giveup": None, "reason": None, "desired": None, "error": None,
-                                           "fail_count": 0, "retry_at": None, "fail_seen": None, "alerted": False})
+                                           "fail_count": 0, "retry_at": None, "fail_seen": None, "alerted": False,
+                                           "prev": None, "was_off": False, "fc_refused_until": None})
 
     def _clear_failures(self, eid: str, st: Dict[str, Any], cur: Optional[str]) -> None:
         """La VMC risponde di nuovo: si torna ai comandi normali e, se era partito l'avviso, lo si dice."""
@@ -298,7 +303,11 @@ class VmcAutomation:
         blocked = bool(st["humid_giveup"] and st["humid_giveup"] > now)
         mode, reason, humid = desired_mode(dev, cfg, now, st["humid"], outdoor_dew, blocked)
         hum = dev.get("humidity")
-        if humid and hum is not None:
+        cur = current_mode(dev)
+        if humid and cur is not None and cur != mode:
+            # La spinta non è (ancora) partita, o è cambiata velocità: il conto riparte da quando gira davvero
+            st["humid_since"] = st["humid_start"] = None
+        elif humid and cur is not None and hum is not None:
             if st["humid_since"] is None:
                 st["humid_since"], st["humid_start"] = now, hum
             elif (now - st["humid_since"]).total_seconds() >= cfg["humid_check_min"] * 60:
@@ -348,6 +357,8 @@ class VmcAutomation:
             st.update(reason=None, desired=None)
             return None
 
+        if st["fc_refused_until"] and st["fc_refused_until"] > now:
+            cfg = dict(cfg, free_cooling=False)
         mode, reason = self._humidity_mode(dev, cfg, st, now, self.outdoor_dew(now))
         st.update(desired=mode, reason=reason)
         cur = current_mode(dev)
@@ -358,20 +369,29 @@ class VmcAutomation:
             # non la riaccende mai da sola, riprende quando qualcuno la riaccende
             if st["fail_count"]:
                 self._clear_failures(eid, st, cur)
-            st.update(last_cmd=None, paused_until=None, reason="Spenta a mano: riprende quando la riaccendi")
+            st.update(last_cmd=None, paused_until=None, was_off=True, reason="Spenta a mano: riprende quando la riaccendi")
             return None
 
-        # Comandi rifiutati in corso: se la VMC ha cambiato stato (da sola o a mano) risponde di nuovo
+        # Comandi rifiutati in corso: risponde di nuovo solo se ha cambiato stato (da sola o a mano).
+        # Se è ferma dov'era e adesso il programma vuole proprio quella modalità, è ancora bloccata.
         manual_while_failing = False
-        if st["fail_count"] and (cur != st["fail_seen"] or cur == mode):
+        if st["fail_count"] and cur != st["fail_seen"]:
             manual_while_failing = cur != mode
             self._clear_failures(eid, st, cur)
+
+        # Riaccesa a mano: il tasto Accendi la fa partire a velocità 1 e si riprende il programma;
+        # se invece è stata riaccesa scegliendo una modalità (es. Boost), quella scelta va rispettata
+        chosen_at_power_on = st["was_off"] and cur not in ("speed:1", mode)
+        st["was_off"] = False
+
+        if st["last_cmd"] and cur == st["last_cmd"]:
+            st["prev"] = None  # comando arrivato: se poi torna com'era prima, l'ha rimessa qualcuno a mano
 
         # Cambio a mano: lo stato non è né quello che abbiamo mandato noi né quello che manderemmo
         recent = st["last_cmd_at"] and (now - st["last_cmd_at"]).total_seconds() < CONFIRM_GRACE_SEC
         if st["last_cmd"] and not recent and cur == st.get("prev") and cur != mode:
             st["last_cmd"] = None  # ancora com'era prima del comando: non è arrivato, si rimanda
-        if manual_while_failing or (st["last_cmd"] and cur not in (st["last_cmd"], mode) and not recent):
+        if manual_while_failing or chosen_at_power_on or (st["last_cmd"] and cur not in (st["last_cmd"], mode) and not recent):
             st["paused_until"] = now + timedelta(hours=cfg["pause_hours"])
             st["last_cmd"] = None
             logger.info("VMC %s cambiata a mano (%s): automazione in pausa fino alle %s",
@@ -397,6 +417,9 @@ class VmcAutomation:
             st.update(last_cmd=mode, last_cmd_at=now, prev=cur, error=None)
             logger.info("VMC %s: %s -> %s (%s)", eid, mode_label(cur), mode_label(mode), reason)
             return mode
+        if mode == "preset:free_cooling":
+            # Provato dal vivo: la VMC può rifiutarlo e poi ignorare i comandi per qualche minuto
+            st["fc_refused_until"] = now + timedelta(hours=FC_REFUSED_HOURS)
         st["fail_count"] += 1
         delay = RETRY_DELAYS_MIN[min(st["fail_count"], len(RETRY_DELAYS_MIN)) - 1]
         st.update(error=res.get("error") or "comando non riuscito", fail_seen=cur,
